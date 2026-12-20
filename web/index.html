@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only  Copyright (C) 2026 Edward Konetzko (konetzed) -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi-view</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f4f2;--card:#fff;--line:#0002;--text:#191919;--soft:#666;--tile:#e9e9e6;--on:#185fa5;--onbg:#e6f1fb;--bad:#a32d2d;--good:#3b6d11}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--card:#222;--line:#fff2;--text:#eee;--soft:#aaa;--tile:#333;--on:#85b7eb;--onbg:#0c447c;--bad:#f09595;--good:#97c459}}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:16px}
+h1{font-size:20px;font-weight:500}
+h2{font-size:14px;font-weight:400;color:var(--soft);margin:20px 0 6px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+label{display:block;font-size:13px;color:var(--soft);margin-top:8px}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px;box-sizing:border-box}
+input[type=text],input[type=password]{width:100%}
+input.code{width:10em;font-family:monospace;letter-spacing:3px}
+input[type=time]{width:auto}
+button{cursor:pointer}
+button.go{background:var(--text);color:var(--card)}
+button[aria-pressed=true]{background:var(--onbg);color:var(--on);border-color:var(--on)}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.between{justify-content:space-between}
+.note{font-size:13px;color:var(--soft);margin:8px 0 0}
+.err{color:var(--bad);font-size:14px}
+.ok{color:var(--good);font-size:14px}
+#wall{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:repeat(12,minmax(0,1fr));gap:3px;aspect-ratio:16/9;margin-top:10px}
+#wall div{background:var(--tile);border-radius:6px;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;padding:2px}
+#wall select{width:100%;font-size:12px;padding:2px}
+</style>
+</head>
+<body>
+<main>
+<h1>pi-view</h1>
+<p id="lost" class="err" hidden>Cannot reach the Pi. Trying again.</p>
+
+<div id="pairing" hidden>
+<h2>Pair this browser</h2>
+<section>
+<label for="code">Code shown on the TV</label>
+<div class="row"><input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7"><button id="pair" class="go">Pair</button><button id="show">Show code on TV</button></div>
+<p id="pairmsg" class="err"></p>
+</section>
+</div>
+
+<div id="app" hidden>
+<div id="statusblock" hidden>
+<h2>Status</h2>
+<section>
+<div class="row between"><strong id="playing"></strong><button id="restart">Restart wall</button></div>
+<p class="note" id="facts"></p>
+<div class="row between"><span class="note" id="version"></span><span><button id="upgrade">Upgrade</button> <button id="rollback">Roll back</button></span></div>
+<p class="note" id="updatelog" style="white-space:pre-wrap"></p>
+<p id="statusmsg" class="err"></p>
+</section>
+</div>
+
+<h2>1. Connect your cameras</h2>
+<section>
+<label for="console">UniFi Protect address</label><input id="console" type="text" placeholder="192.168.1.1" autocapitalize="off" spellcheck="false">
+<label for="key">API key</label><input id="key" type="password" autocomplete="off">
+<div class="row"><button id="connect">Find cameras</button><span id="connectmsg"></span></div>
+<p class="note">The key is saved on the Pi and never shown again. This page uses plain HTTP, so use it on your own network only.</p>
+</section>
+
+<div id="layoutblock" hidden>
+<h2>2. Lay out the wall</h2>
+<section>
+<div class="row" id="presets" style="margin-top:0"></div>
+<div id="wall"></div>
+<div class="row"><button id="save" class="go">Save and start the wall</button><span id="savemsg"></span></div>
+<p class="note">Large tiles use the camera's Medium stream and small ones Low. 16 is the most a Pi 4 has played. 4K is never used.</p>
+</section>
+</div>
+
+<h2>3. TV schedule</h2>
+<section>
+<label style="font-size:15px;color:inherit"><input type="checkbox" id="tvon"> Turn the TV off at night</label>
+<div class="row">Off at <input type="time" id="off"> on again at <input type="time" id="on"></div>
+<div class="row"><button id="savetv">Save times</button><span id="tvmsg"></span></div>
+</section>
+</div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const grid = n => [...Array(n * n)].map((_, i) => [(i % n) * 12 / n, Math.floor(i / n) * 12 / n, 12 / n, 12 / n]);
+const LAYOUTS = {"1": grid(1), "4": grid(2), "6": [[0,0,8,8],[8,0,4,4],[8,4,4,4],[0,8,4,4],[4,8,4,4],[8,8,4,4]], "9": grid(3), "16": grid(4)};
+let cameras = [], layout = "9", tiles = [], loaded = false, wallTouched = false;
+
+async function call(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "That did not work.");
+  return data;
+}
+const say = (id, text, good) => { $(id).textContent = text; $(id).className = good ? "ok" : "err"; };
+
+async function act(button, msg, busy, done, work) {
+  button.disabled = true;
+  say(msg, busy, true);
+  try { await work(); say(msg, done, true); await refresh(); }
+  catch (e) { say(msg, e.message, false); }
+  finally { button.disabled = false; }
+}
+
+function drawWall() {
+  const names = cameras.filter(c => c.usable).map(c => c.name);
+  $("wall").textContent = "";
+  LAYOUTS[layout].forEach(([x, y, w, h], i) => {
+    const cell = document.createElement("div"), pick = document.createElement("select");
+    cell.style.gridColumn = `${x + 1} / span ${w}`;
+    cell.style.gridRow = `${y + 1} / span ${h}`;
+    pick.setAttribute("aria-label", `Camera for tile ${i + 1}`);
+    pick.add(new Option("Empty", ""));
+    names.forEach(n => pick.add(new Option(n, n)));
+    pick.value = names.includes(tiles[i]) ? tiles[i] : "";
+    pick.onchange = () => { tiles[i] = pick.value; wallTouched = true; };
+    cell.appendChild(pick);
+    $("wall").appendChild(cell);
+  });
+  [...$("presets").children].forEach(b => b.setAttribute("aria-pressed", b.dataset.k === layout));
+}
+
+Object.keys(LAYOUTS).forEach(k => {
+  const b = document.createElement("button");
+  b.textContent = k + (k === "1" ? " camera" : " cameras");
+  b.dataset.k = k;
+  b.onclick = () => { layout = k; wallTouched = true; drawWall(); };
+  $("presets").appendChild(b);
+});
+
+// Fill the tiles with cameras not yet placed, so a first setup needs no picking.
+function suggest() {
+  const names = cameras.filter(c => c.usable).map(c => c.name);
+  layout = names.length > 6 ? "9" : names.length > 4 ? "6" : names.length > 1 ? "4" : "1";
+  tiles = names.slice(0, LAYOUTS[layout].length);
+}
+
+// "v0.10.0" is newer than "v0.9.1"; anything that is not a version number is never newer.
+function after(a, b) {
+  const [x, y] = [a, b].map(v => (/^v(\d+)\.(\d+)\.(\d+)$/.exec(v) || []).slice(1).map(Number));
+  const i = x.findIndex((n, k) => n !== y[k]);
+  return x.length === 3 && y.length === 3 && i >= 0 && x[i] > y[i];
+}
+
+function show(state) {
+  $("pairing").hidden = state.paired;
+  $("app").hidden = !state.paired;
+  if (!state.paired) return;
+  const s = state.status, changed = JSON.stringify(cameras) !== JSON.stringify(state.cameras);
+  cameras = state.cameras;
+  if (!loaded) {
+    $("console").value = state.console;
+    $("tvon").checked = state.tv.enabled;
+    $("off").value = state.tv.off;
+    $("on").value = state.tv.on;
+  }
+  $("key").placeholder = state.hasKey ? "Saved. Leave empty to keep it." : "";
+  if ((!loaded || changed) && !wallTouched) {
+    if (state.layout) { layout = state.layout; tiles = [...state.tiles]; } else suggest();
+    drawWall();
+  } else if (changed) drawWall();
+  $("layoutblock").hidden = !cameras.some(c => c.usable);
+  $("statusblock").hidden = !state.configured;
+  $("playing").textContent = !s.running ? "The wall is stopped" : s.playing ? `${s.playing[0]} of ${s.playing[1]} tiles playing` : "The wall is starting";
+  $("facts").textContent = [s.temp === null ? "" : `${s.temp} °C`, s.drops ? `${s.drops} drops today` : "no drops today", s.tvOff ? "TV off by schedule" : "TV on"].filter(Boolean).join(" · ");
+  const newer = s.latest && after(s.latest, s.version);
+  $("version").textContent = `pi-view ${s.version}` + (newer ? ` · ${s.latest} available` : "");
+  $("upgrade").disabled = !newer;
+  $("rollback").hidden = !s.previous;
+  $("rollback").textContent = `Roll back to ${s.previous}`;
+  $("updatelog").textContent = s.updateLog;
+  loaded = true;
+}
+
+async function refresh() {
+  try { show(await call("/api/state")); $("lost").hidden = true; }
+  catch (e) { $("lost").hidden = false; }
+}
+
+$("pair").onclick = () => act($("pair"), "pairmsg", "", "", () => call("/api/pair", {code: $("code").value}));
+$("code").onkeydown = e => { if (e.key === "Enter") $("pair").click(); };
+$("show").onclick = () => act($("show"), "pairmsg", "", "The code is on the TV for two minutes.", () => call("/api/show-code", {}));
+$("connect").onclick = () => act($("connect"), "connectmsg", "Finding cameras. This takes a little while.", "Cameras found.", async () => {
+  await call("/api/connect", {console: $("console").value, key: $("key").value});
+  $("key").value = "";
+});
+$("save").onclick = () => act($("save"), "savemsg", "Starting the wall.", "Saved.", async () => {
+  await call("/api/layout", {layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || "")});
+  wallTouched = false;
+});
+$("savetv").onclick = () => act($("savetv"), "tvmsg", "Saving.", "Saved.", () => call("/api/tv", {enabled: $("tvon").checked, off: $("off").value, on: $("on").value}));
+$("restart").onclick = () => act($("restart"), "statusmsg", "Restarting.", "Restarted.", () => call("/api/restart", {}));
+$("upgrade").onclick = () => act($("upgrade"), "statusmsg", "Starting.", "Upgrading. The wall restarts in a moment.", () => call("/api/upgrade", {}));
+$("rollback").onclick = () => { if (confirm("Go back to the earlier version?")) act($("rollback"), "statusmsg", "Starting.", "Rolling back.", () => call("/api/rollback", {})); };
+
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+</script>
+</body>
+</html>

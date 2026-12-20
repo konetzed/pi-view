@@ -51,7 +51,15 @@ def stop():
             if not running():
                 break
             time.sleep(0.1)
-if args[0] == "stop":
+webflag = home + "/web-running"
+if "pi-view-web.service" in args:
+    if args[0] == "restart":
+        open(webflag, "w").close()
+    elif args[0] == "disable" and os.path.exists(webflag):
+        os.remove(webflag)
+    elif args[0] == "is-active":
+        print("active" if os.path.exists(webflag) else "inactive")
+elif args[0] == "stop":
     stop()
 elif args[0] == "restart":
     stop()
@@ -120,7 +128,7 @@ class PiView(unittest.TestCase):
     def stop_service(self):
         subprocess.run([f"{self.home}/bin/systemctl", "--user", "stop", "pi-view.service"], env=self.env)
 
-    def release(self, tag, broken=False):
+    def release(self, tag, broken=False, web=True):
         out = io.BytesIO()
         with tarfile.open(fileobj=out, mode="w:gz") as archive:
             def add(name, data):
@@ -128,10 +136,16 @@ class PiView(unittest.TestCase):
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
             add("VERSION", f"{tag[1:]}\n".encode())
+            if web:
+                for name in ("web.py", "web/index.html"):
+                    with open(f"{REPO}/{name}", "rb") as f:
+                        add(name, f.read())
             for name in ("tiles.py", "discover.py", "tv.py", "update.py"):
                 with open(f"{REPO}/{name}", "rb") as f:
                     add(name, b"raise SystemExit(1)\n" if broken and name == "tiles.py" else f.read())
             for name in os.listdir(f"{REPO}/systemd"):
+                if not web and name == "pi-view-web.service":
+                    continue
                 with open(f"{REPO}/systemd/{name}", "rb") as f:
                     add(f"systemd/{name}", f.read())
         with open(f"{self.home}/dl/{tag}.tar.gz", "wb") as f:
@@ -206,6 +220,37 @@ class PiView(unittest.TestCase):
         self.assertFalse(os.path.exists(f"{self.home}/.local/state/pi-view/drops.log"))
         service.send_signal(signal.SIGTERM)
         service.wait(10)
+
+    def test_named_layout_with_an_empty_tile(self):
+        path = f"{self.home}/.config/pi-view/config.json"
+        with open(path, "w") as f:
+            json.dump({"layout": "6", "cameras": ["cam 0", "", "cam 1", "cam 2"]}, f)
+        r = self.tiles("config")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(f"{self.home}/.config/labwc/rc.xml") as f:
+            xml = f.read()
+        self.assertEqual(xml.count("MoveTo"), 3)
+        self.assertIn('<action name="MoveTo" x="0" y="0"/>\n      <action name="ResizeTo" width="1280" height="720"/>', xml)
+        self.assertIn('<action name="MoveTo" x="1280" y="360"/>\n      <action name="ResizeTo" width="640" height="360"/>', xml)
+
+    def test_nothing_chosen_yet_is_not_a_failure(self):
+        with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
+            json.dump({"console": "192.0.2.1"}, f)
+        self.assertEqual(self.tiles("run").returncode, 0)
+        self.assertIn("open the web page", self.tiles("config").stderr)
+
+    def test_the_web_page_comes_and_goes_with_the_version(self):
+        self.release("v0.1.0", web=False)
+        self.release("v0.3.0")
+        unit = f"{self.home}/.config/systemd/user/pi-view-web.service"
+        self.assertIn("v0.1.0 is running", self.update().stdout)
+        self.assertFalse(os.path.exists(unit))
+        r = self.update(latest="v0.3.0")
+        self.assertIn("v0.3.0 is running", r.stdout, r.stderr)
+        self.assertTrue(os.path.exists(unit) and os.path.exists(f"{self.home}/web-running"))
+        r = self.update("rollback")
+        self.assertIn("v0.1.0 is running", r.stdout, r.stderr)
+        self.assertFalse(os.path.exists(unit) or os.path.exists(f"{self.home}/web-running"))
 
     def test_install_upgrade_rollback_and_bad_release(self):
         for tag in ("v0.1.0", "v0.1.1"):

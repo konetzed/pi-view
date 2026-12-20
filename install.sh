@@ -165,8 +165,10 @@ EOF
 
     say ""
     say "Done. The TV timers use this Pi's time zone: $(timedatectl show -p Timezone --value 2>/dev/null || echo unknown)"
-    if [ ! -f "$HOME/.config/pi-view/config.json" ]; then
-        say "Next, add your cameras: see 'Settings' at https://github.com/$REPO"
+    if [ ! -f "$HOME/.config/pi-view/streams.json" ]; then
+        local ip
+        ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+        say "Next, open http://${ip:-ADDRESS-OF-THIS-PI}:8080 and type the code shown on the TV."
     fi
     if [ $reboot -eq 1 ]; then
         if [ $yes -eq 0 ] && ask "A reboot is needed to finish. Reboot now? [y/N]" n; then

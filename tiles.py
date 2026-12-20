@@ -34,22 +34,51 @@ PIDS = f"{DIR}/tiles.pids"
 LOGS = f"{DIR}/logs"
 IPC = f"{DIR}/ipc"
 
-# Your screen, grid and cameras: see config.example.json.
+# Your screen, layout and cameras: the web page writes this file (see also config.example.json).
 try:
     with open(f"{CONF}/config.json") as f:
         CFG = json.load(f)
-    ORDER = CFG["cameras"]  # left to right, top to bottom; names as the recorder spells them
-except (OSError, ValueError, KeyError) as e:
-    sys.exit(f"cannot read {CONF}/config.json ({type(e).__name__}: {e}); start from config.example.json")
+    NAMES = CFG.get("cameras") or []  # one per tile, left to right, top to bottom; "" leaves a tile empty
+except (OSError, ValueError, AttributeError) as e:
+    sys.exit(f"cannot read {CONF}/config.json ({type(e).__name__}: {e}); open the web page, or see config.example.json")
+
+
+def grid(n):
+    return [(x * 12 // n, y * 12 // n, 12 // n, 12 // n) for y in range(n) for x in range(n)]
+
+
+# Named layouts, as (column, row, width, height) on a 12x12 grid over a 16:9 wall. web.py offers the same ones.
+LAYOUTS = {
+    "1": grid(1),
+    "4": grid(2),
+    "6": [(0, 0, 8, 8), (8, 0, 4, 4), (8, 4, 4, 4), (0, 8, 4, 4), (4, 8, 4, 4), (8, 8, 4, 4)],
+    "9": grid(3),
+    "16": grid(4),
+}
 
 W, H = CFG.get("screen", [1920, 1080])
-COLS, ROWS = CFG.get("grid", [3, 3])
-if not 0 < len(ORDER) <= COLS * ROWS:
-    sys.exit(f"config.json lists {len(ORDER)} cameras for a {COLS}x{ROWS} grid")
-TW = min(W // COLS, (H // ROWS) * 16 // 9)  # keep every tile 16:9 and the grid on the screen
-TH = TW * 9 // 16
-X0 = (W - COLS * TW) // 2  # centre the grid
-Y0 = (H - ROWS * TH) // 2
+if CFG.get("layout"):
+    cells = LAYOUTS.get(str(CFG["layout"])) or sys.exit(f"config.json: unknown layout {CFG['layout']!r}")
+    AW = min(W, H * 16 // 9)  # the wall is 16:9, centred on the screen
+    AH = AW * 9 // 16
+    SPOTS = [((W - AW) // 2 + x * AW // 12, (H - AH) // 2 + y * AH // 12, w * AW // 12, h * AH // 12)
+             for x, y, w, h in cells]
+    BIG = [w > 4 for _, _, w, _ in cells]  # large tiles get the Medium stream
+else:  # a plain grid of any size
+    COLS, ROWS = CFG.get("grid", [3, 3])
+    TW = min(W // COLS, (H // ROWS) * 16 // 9)  # keep every tile 16:9 and the grid on the screen
+    TH = TW * 9 // 16
+    SPOTS = [((W - COLS * TW) // 2 + (i % COLS) * TW, (H - ROWS * TH) // 2 + (i // COLS) * TH, TW, TH)
+             for i in range(COLS * ROWS)]
+    BIG = [False] * len(SPOTS)
+if len(NAMES) > len(SPOTS):
+    sys.exit(f"config.json lists {len(NAMES)} cameras for {len(SPOTS)} tiles")
+TILES = [(n, spot, big) for n, spot, big in zip(NAMES, SPOTS, BIG) if n]
+ORDER = [n for n, _, _ in TILES]
+RECTS = [spot for _, spot, _ in TILES]
+MEDIUM = [big for _, _, big in TILES]
+if not ORDER:  # not set up yet: the service has nothing to do, which is not a failure
+    sys.exit(0 if sys.argv[1:2] == ["run"] else "no cameras chosen yet: open the web page")
 DEFAULT_VARIANT = "rtsps+zc"  # encrypted stream, zero-copy decode
 os.makedirs(DIR, mode=0o700, exist_ok=True)
 
@@ -72,11 +101,11 @@ def config():
     rules = ['    <windowRule identifier="pi-view-*">\n      <serverDecoration>no</serverDecoration>\n'
              '      <skipTaskbar>yes</skipTaskbar>\n    </windowRule>']
     for i in range(len(ORDER)):
-        x, y = X0 + (i % COLS) * TW, Y0 + (i // COLS) * TH
+        x, y, w, h = RECTS[i]
         rules.append(
             f'    <windowRule identifier="pi-view-{i + 1}">\n'
             f'      <action name="MoveTo" x="{x}" y="{y}"/>\n'
-            f'      <action name="ResizeTo" width="{TW}" height="{TH}"/>\n'
+            f'      <action name="ResizeTo" width="{w}" height="{h}"/>\n'
             f"    </windowRule>"
         )
     xml = '<?xml version="1.0"?>\n<labwc_config>\n  <windowRules>\n' + "\n".join(rules) + "\n  </windowRules>\n</labwc_config>\n"
@@ -115,10 +144,11 @@ def launch(i, quality, hwdec, env, by_name):
     cam = by_name[ORDER[i]]
     url = cam["streams"].get(quality) or cam["streams"].get("low") or cam["streams"].get("medium")
     # Optional per-tile experiment, read on every launch: ~/.local/state/pi-view/variants.json  {"2": "udp", "7": "rtsps"}
+    default = DEFAULT_VARIANT + ("+med" if MEDIUM[i] else "")
     try:
-        variant = json.load(open(f"{DIR}/variants.json")).get(str(i + 1), DEFAULT_VARIANT)
+        variant = json.load(open(f"{DIR}/variants.json")).get(str(i + 1), default)
     except (FileNotFoundError, ValueError):
-        variant = DEFAULT_VARIANT
+        variant = default
     tokens = set(variant.split("+"))  # e.g. "rtsps+sw": rtsps = encrypted, sw = software decode, gpu = classic gpu video output
     transport = "udp" if "udp" in tokens else "tcp"
     extra = []
@@ -140,7 +170,8 @@ def launch(i, quality, hwdec, env, by_name):
         "mpv", f"--wayland-app-id=pi-view-{i + 1}", f"--title=pi-view-{i + 1}",
         "--no-terminal", "--no-audio", "--no-osc", "--no-input-default-bindings",
         "--profile=low-latency", "--cache=no", f"--demuxer-lavf-o=rtsp_transport={transport}",
-        f"--hwdec={hwdec}", f"--geometry={TW}x{TH}", "--keepaspect=yes",
+        f"--hwdec={hwdec}", f"--geometry={RECTS[i][2]}x{RECTS[i][3]}", "--keepaspect=yes",
+        "--panscan=1.0",  # fill the tile, cropping 4:3 cameras
         f"--input-ipc-server={IPC}/t{i + 1}.sock",
         f"--log-file={LOGS}/t{i + 1}.log", "--msg-level=all=info,vd=v,vo=v",
         *extra,
@@ -250,7 +281,7 @@ def watch(quality, hwdec):
                     elif now - max(moved_at.get(i, 0), last_start.get(i, 0)) >= STALL_AFTER:
                         idle = now - max(moved_at.get(i, 0), last_start.get(i, 0))
                         with open(DROPS, "a") as f:
-                            f.write(f"{time.strftime('%H:%M:%S')} tile {i + 1} {ORDER[i]} STALLED (no video progress for {idle:.0f}s); stopping player\n")
+                            f.write(f"{time.strftime('%F %T')} tile {i + 1} {ORDER[i]} STALLED (no video progress for {idle:.0f}s); stopping player\n")
                         os.kill(pid, signal.SIGTERM)
                         term_at[i] = now
                 continue
@@ -266,7 +297,7 @@ def watch(quality, hwdec):
                 del term_at[i]  # the stall was already logged; this is just the player we stopped
             else:
                 with open(DROPS, "a") as f:  # stamped with when it was seen, not when it is restarted
-                    at = time.strftime("%H:%M:%S", time.localtime(seen))
+                    at = time.strftime("%F %T", time.localtime(seen))
                     f.write(f"{at} tile {i + 1} {ORDER[i]} ended after {up:.0f}s; restart in {delay}s\n")
             pending[i] = seen + delay
         for i, when in list(pending.items()):

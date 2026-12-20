@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Edward Konetzko (konetzed)
+"""pi-view's setup and status web page, on port 8080.
+
+A browser is let in by typing the six-digit code that this program puts on the TV. The page is meant for your
+home network: it speaks plain HTTP. It never sends the API key or a stream address to a browser.
+"""
+import contextlib
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.path.expanduser("~")
+RT = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+CONF = f"{HOME}/.config/pi-view"
+STATE = f"{HOME}/.local/state/pi-view"
+UNITS = f"{HOME}/.config/systemd/user"
+CONFIG = f"{CONF}/config.json"
+KEY = f"{CONF}/api-key"
+STREAMS = f"{CONF}/streams.json"
+SESSIONS = f"{CONF}/sessions.json"
+PORT = int(os.environ.get("PI_VIEW_PORT", "8080"))
+
+LAYOUT_TILES = {"1": 1, "4": 4, "6": 6, "9": 9, "16": 16}  # the shapes are in tiles.py and web/index.html
+CODE_LIFE = 600  # seconds a pairing code works
+SHOW_FOR = 120  # seconds the code stays on a set-up TV after someone asks for it
+TRIES = 5  # wrong codes before a new one is made
+
+
+class Problem(Exception):
+    """Something to tell the person using the page."""
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_private(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60)
+
+
+def addresses():
+    """This Pi's IPv4 addresses, then its .local name, as URLs."""
+    ips = []
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=10).stdout
+        ips = [a for a in out.split() if re.fullmatch(r"\d+(\.\d+){3}", a)]
+    return [f"http://{a}:{PORT}" for a in ips], f"http://{socket.gethostname()}.local:{PORT}"
+
+
+def configured():
+    return bool(read_json(CONFIG, {}).get("cameras")) and os.path.exists(STREAMS)
+
+
+class Pairing:
+    """The code on the TV, and the browsers that have typed it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.code, self.made, self.wrong, self.wait_until = "", 0.0, 0, 0.0
+        self.show_until = 0.0
+        self.sessions = set(read_json(SESSIONS, []))
+
+    def current(self):
+        with self.lock:
+            if not self.code or time.time() - self.made > CODE_LIFE:
+                self._new()
+            return self.code
+
+    def _new(self):
+        self.code, self.made, self.wrong = f"{secrets.randbelow(10**6):06d}", time.time(), 0
+
+    @staticmethod
+    def _digest(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def pair(self, code):
+        """Return a new session token if the code is right."""
+        right = self.current()
+        with self.lock:
+            if time.time() < self.wait_until:
+                raise Problem("Too many wrong codes. Wait half a minute and use the new code on the TV.")
+            if not hmac.compare_digest(str(code).replace(" ", "").encode(), right.encode()):
+                self.wrong += 1
+                if self.wrong >= TRIES:
+                    self._new()
+                    self.wait_until = time.time() + 30
+                raise Problem("That is not the code on the TV.")
+            token = secrets.token_urlsafe(32)
+            self.sessions.add(self._digest(token))
+            write_private(SESSIONS, json.dumps(sorted(self.sessions)))
+            self._new()  # each code lets one browser in
+            self.show_until = 0
+            return token
+
+    def known(self, token):
+        return bool(token) and self._digest(token) in self.sessions
+
+
+class TvScreen:
+    """Puts the address and pairing code on the TV while they are needed."""
+
+    def __init__(self, pairing):
+        self.pairing, self.player, self.text = pairing, None, None
+
+    def message(self):
+        ips, name = addresses()
+        code = self.pairing.current()
+        lines = ["pi-view", "", "On your phone or computer, open", *(ips or ["(no network yet)"])]
+        lines += [f"or, on the same network as this screen, {name}", "", "and enter this code", f"{code[:3]} {code[3:]}"]
+        return "\n".join(lines)
+
+    def update(self):
+        wanted = not configured() or time.time() < self.pairing.show_until
+        socket_name = next((n for n in sorted(os.listdir(RT)) if n.startswith("wayland-") and not n.endswith(".lock")),
+                           None) if os.path.isdir(RT) else None
+        text = self.message() if wanted and socket_name else None
+        if self.player and self.player.poll() is not None:
+            self.player, self.text = None, None
+        if text == self.text:
+            return
+        self.hide()
+        if text:
+            self.player = subprocess.Popen(
+                ["mpv", "av://lavfi:color=c=black:s=1920x1080:r=1", "--no-config", "--no-terminal", "--fullscreen",
+                 "--no-osc", "--no-input-default-bindings", "--wayland-app-id=pi-view-setup", "--title=pi-view-setup",
+                 "--osd-level=1", "--osd-align-x=center", "--osd-align-y=center", "--osd-font-size=38",
+                 f"--osd-msg1={text}"],
+                env=dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=socket_name),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.text = text
+
+    def hide(self):
+        if self.player:
+            self.player.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.player.wait(5)
+        self.player, self.text = None, None
+
+    def run(self):
+        while True:
+            try:
+                self.update()
+            except Exception as e:  # keep the page working even if the screen cannot be drawn
+                print(f"setup screen: {type(e).__name__}: {e}", file=sys.stderr)
+            time.sleep(2)
+
+
+def updater():
+    spec = importlib.util.spec_from_file_location("pi_view_update", f"{HERE}/update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Wall:
+    """Everything the page can read or change."""
+
+    def __init__(self):
+        self.lock = threading.Lock()  # one change at a time
+        self.cache = {}
+
+    def cached(self, name, life, work):
+        value, at = self.cache.get(name, (None, 0))
+        if time.time() - at > life:
+            value = work()
+            self.cache[name] = (value, time.time())
+        return value
+
+    # ---- reading
+
+    def cameras(self):
+        out = []
+        for c in read_json(STREAMS, {}).get("cameras", []):
+            out.append({"name": c.get("name", "").strip(), "usable": bool(c.get("streams"))})
+        return out
+
+    def timers(self):
+        times = {}
+        for which in ("off", "on"):
+            text = ""
+            for path in (f"{UNITS}/pi-view-tv-{which}.timer", f"{HERE}/systemd/pi-view-tv-{which}.timer"):
+                with contextlib.suppress(OSError), open(path) as f:
+                    text = f.read()
+                    break
+            m = re.search(r"OnCalendar=\S+ (\d\d:\d\d)", text)
+            times[which] = m.group(1) if m else ""
+        times["enabled"] = systemctl("is-enabled", "pi-view-tv-off.timer").stdout.strip() == "enabled"
+        return times
+
+    def playing(self):
+        def look():
+            r = subprocess.run([sys.executable, "-I", f"{HERE}/tiles.py", "health"], capture_output=True, text=True,
+                               timeout=60)
+            m = re.search(r"playing (\d+) of (\d+)", r.stdout)
+            return [int(m.group(1)), int(m.group(2))] if m else None
+
+        return self.cached("playing", 10, look)
+
+    def status(self):
+        temp = None
+        with contextlib.suppress(OSError, ValueError), open("/sys/class/thermal/thermal_zone0/temp") as f:
+            temp = round(int(f.read()) / 1000)
+        drops = 0
+        with contextlib.suppress(OSError), open(f"{STATE}/drops.log") as f:
+            today = time.strftime("%F")
+            drops = sum(line.startswith(today) for line in f)
+        up = updater()
+
+        def newest():
+            try:
+                return up.latest_tag()
+            except Exception:
+                return None
+
+        previous = os.path.realpath(up.PREVIOUS) if os.path.islink(up.PREVIOUS) else None
+        log = ""
+        with contextlib.suppress(OSError), open(f"{STATE}/update.log") as f:
+            log = f.read()[-600:]
+        return {
+            "running": systemctl("is-active", "pi-view.service").stdout.strip() == "active",
+            "playing": self.playing(),
+            "temp": temp,
+            "drops": drops,
+            "tvOff": os.path.exists(f"{STATE}/tv-off"),
+            "version": up.version_of(HERE),
+            "latest": self.cached("latest", 3600, newest),
+            # an earlier version without this page cannot be chosen from it
+            "previous": up.version_of(previous) if previous and os.path.exists(f"{previous}/web.py") else None,
+            "updateLog": log,
+        }
+
+    def state(self):
+        cfg = read_json(CONFIG, {})
+        layout = str(cfg.get("layout") or "")
+        if not layout and cfg.get("cameras"):  # a square grid written by hand is one of the layouts
+            grid = cfg.get("grid", [3, 3])
+            layout = {(1, 1): "1", (2, 2): "4", (3, 3): "9", (4, 4): "16"}.get(tuple(grid), "")
+        return {
+            "configured": configured(),
+            "console": cfg.get("console", ""),
+            "hasKey": os.path.exists(KEY),
+            "layout": layout,
+            "tiles": cfg.get("cameras") or [],
+            "cameras": self.cameras(),
+            "tv": self.timers(),
+            "status": self.status(),
+        }
+
+    # ---- changing
+
+    def connect(self, console, key):
+        console = re.sub(r"^https?://", "", str(console).strip()).strip("/")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", console):
+            raise Problem("Enter the address of UniFi Protect, such as 192.168.1.1.")
+        key = str(key).strip()
+        cfg = read_json(CONFIG, {})
+        old_key = None
+        with contextlib.suppress(OSError), open(KEY) as f:
+            old_key = f.read().strip()
+        if not key:
+            if not old_key:
+                raise Problem("Enter the API key.")
+            if console != cfg.get("console"):  # a saved key only ever goes to the address it was entered for
+                raise Problem("The address changed, so enter the API key again.")
+            key = old_key
+        if not re.fullmatch(r"[\x21-\x7e]{8,200}", key):
+            raise Problem("That does not look like an API key.")
+        write_private(KEY, key + "\n")
+        r = subprocess.run([sys.executable, "-I", f"{HERE}/discover.py", console], capture_output=True, text=True,
+                           timeout=300)
+        if r.returncode != 0 or not any(c["usable"] for c in self.cameras()):
+            if old_key:
+                write_private(KEY, old_key + "\n")
+            else:
+                with contextlib.suppress(OSError):
+                    os.remove(KEY)
+            if "HTTP 401" in r.stderr or "HTTP 403" in r.stderr:
+                raise Problem("UniFi Protect did not accept that API key.")
+            if "HTTP 0" in r.stderr:
+                raise Problem(f"Could not reach UniFi Protect at {console}.")
+            raise Problem("No cameras with streams were found there.")
+        cfg["console"] = console
+        write_private(CONFIG, json.dumps(cfg, indent=2))
+
+    def layout(self, layout, tiles):
+        layout = str(layout)
+        if layout not in LAYOUT_TILES:
+            raise Problem("Pick one of the layouts.")
+        usable = {c["name"] for c in self.cameras() if c["usable"]}
+        if not isinstance(tiles, list) or len(tiles) > LAYOUT_TILES[layout]:
+            raise Problem("That does not fit the layout.")
+        tiles = [str(t) for t in tiles]
+        unknown = [t for t in tiles if t and t not in usable]
+        if unknown:
+            raise Problem(f"No stream for {unknown[0]}. Find the cameras again.")
+        if not any(tiles):
+            raise Problem("Choose at least one camera.")
+        cfg = read_json(CONFIG, {})
+        cfg.update(layout=layout, cameras=tiles)
+        cfg.pop("grid", None)
+        write_private(CONFIG, json.dumps(cfg, indent=2))
+        with contextlib.suppress(OSError):  # per-tile overrides belong to the old arrangement
+            os.replace(f"{STATE}/variants.json", f"{STATE}/variants.json.old")
+        self.restart()
+
+    def tv(self, enabled, off, on):
+        timers = ("pi-view-tv-off.timer", "pi-view-tv-on.timer")
+        if enabled:
+            for value in (off, on):
+                if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(value)):
+                    raise Problem("Times look like 22:00.")
+            if off == on:
+                raise Problem("The off and on times are the same.")
+        os.makedirs(UNITS, exist_ok=True)
+        for which, value in (("off", off), ("on", on)):
+            with open(f"{HERE}/systemd/pi-view-tv-{which}.timer") as f:
+                text = f.read()
+            path = f"{UNITS}/pi-view-tv-{which}.timer"
+            if enabled:
+                text = re.sub(r"OnCalendar=.*", f"OnCalendar=*-*-* {value}:00", text)
+                text = re.sub(r"Description=.*", f"Description=pi-view: TV {which} at {value}", text)
+                with open(path, "w") as f:
+                    f.write(text)
+        systemctl("daemon-reload")
+        if enabled:
+            systemctl("enable", *timers)
+            systemctl("restart", *timers)
+        else:
+            systemctl("disable", "--now", *timers)
+            if os.path.exists(f"{STATE}/tv-off"):  # do not leave the TV dark with nothing to wake it
+                subprocess.run([sys.executable, "-I", f"{HERE}/tv.py", "on"], capture_output=True, timeout=120)
+
+    def restart(self):
+        self.cache.pop("playing", None)
+        r = systemctl("restart", "pi-view.service")
+        if r.returncode != 0:
+            raise Problem("The wall did not restart.")
+
+    def upgrade(self, rollback):
+        """Run the updater on its own, because it restarts this web server."""
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        log = f"{STATE}/update.log"
+        open(log, "w").close()
+        r = subprocess.run(
+            ["systemd-run", "--user", "--collect", "--unit=pi-view-update", f"--property=StandardOutput=append:{log}",
+             f"--property=StandardError=append:{log}", sys.executable, "-I", f"{HOME}/pi-view/update.py",
+             *(["rollback"] if rollback else [])], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise Problem("An upgrade is already running, or it could not be started.")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "pi-view"
+    sys_version = ""
+    pairing: Pairing
+    wall: Wall
+
+    def log_message(self, *args):
+        pass  # nothing a browser sends belongs in a log
+
+    def reply(self, status, body, kind="application/json", cookie=None):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def paired(self):
+        m = re.search(r"(?:^|;\s*)pi_view=([A-Za-z0-9_-]+)", self.headers.get("Cookie", ""))
+        return self.pairing.known(m.group(1) if m else None)
+
+    def do_GET(self):
+        if self.path == "/":
+            with open(f"{HERE}/web/index.html", "rb") as f:
+                return self.reply(200, f.read(), "text/html; charset=utf-8")
+        if self.path == "/api/state":
+            if not self.paired():
+                return self.reply(200, {"paired": False})
+            return self.reply(200, {"paired": True, **self.wall.state()})
+        self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        origin = self.headers.get("Origin")
+        if origin and origin.split("//", 1)[-1] != self.headers.get("Host"):
+            return self.reply(403, {"error": "wrong origin"})
+        if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+            return self.reply(415, {"error": "send JSON"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 65536:
+                return self.reply(413, {"error": "too large"})
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self.reply(400, {"error": "bad request"})
+        try:
+            if self.path == "/api/show-code":
+                self.pairing.show_until = time.time() + SHOW_FOR
+                return self.reply(200, {})
+            if self.path == "/api/pair":
+                token = self.pairing.pair(body.get("code", ""))
+                return self.reply(200, {}, cookie=f"pi_view={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
+            if not self.paired():
+                return self.reply(401, {"error": "Pair this browser first."})
+            actions = {
+                "/api/connect": lambda: self.wall.connect(body.get("console", ""), body.get("key", "")),
+                "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles")),
+                "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", "")),
+                "/api/restart": self.wall.restart,
+                "/api/upgrade": lambda: self.wall.upgrade(False),
+                "/api/rollback": lambda: self.wall.upgrade(True),
+            }
+            if self.path not in actions:
+                return self.reply(404, {"error": "not found"})
+            if not self.wall.lock.acquire(blocking=False):
+                return self.reply(409, {"error": "Still working on the last change."})
+            try:
+                actions[self.path]()
+            finally:
+                self.wall.lock.release()
+            self.reply(200, {})
+        except Problem as e:
+            self.reply(400, {"error": str(e)})
+        except Exception as e:
+            print(f"{self.path}: {type(e).__name__}", file=sys.stderr)  # not the text: it could hold a secret
+            self.reply(500, {"error": "Something went wrong on the Pi."})
+
+
+def main():
+    Handler.pairing = Pairing()
+    Handler.wall = Wall()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    screen = TvScreen(Handler.pairing)
+    threading.Thread(target=screen.run, daemon=True).start()
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

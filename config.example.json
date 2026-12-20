@@ -1,7 +1,7 @@
 {
   "console": "192.0.2.10",
   "screen": [1920, 1080],
-  "grid": [3, 3],
+  "layout": "9",
   "cameras": [
     "Front Door",
     "Driveway",

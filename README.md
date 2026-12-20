@@ -3,7 +3,7 @@
 A camera wall for Raspberry Pi, with UniFi Protect discovery: one `mpv` window per camera, placed
 in a grid on the TV, restarted when a stream drops, with the TV switched off and on over HDMI-CEC.
 
-**Status: early.** It starts at boot and can be upgraded and rolled back. There is no web setup page yet.
+**Status: early.** It starts at boot, is set up from a web page, and can be upgraded and rolled back.
 
 ## What has been tested
 
@@ -37,34 +37,29 @@ It checks the Pi, lists what it would change, and asks before doing it. It uses 
 | `gpu_mem=256` in `/boot/firmware/config.txt` (the old file is kept) | without it, extra tiles stay black |
 | `video` and `render` groups | access to the video hardware |
 | a few lines in `~/.profile` | start the compositor on the first console |
-| the newest release in `~/pi-view` | the wall service and the TV timers |
+| the newest release in `~/pi-view` | the wall service, the web page and the TV timers |
 
 Reboot when it asks. Running it again is safe, and `bash /tmp/install.sh --dry-run` only shows what it would do.
 
 ### Settings
 
-```bash
-mkdir -p ~/.config/pi-view && cp ~/pi-view/config.example.json ~/.config/pi-view/config.json
-```
+After the reboot the TV shows an address and a six-digit code. Open the address on your phone or
+computer, type the code, then:
 
-Edit `config.json`: `console` is your UniFi Protect address, `grid` is columns and rows, and `cameras`
-lists camera names as Protect spells them, left to right and top to bottom.
+1. **Connect your cameras:** enter your UniFi Protect address and an Integration API key (create one in
+   Protect).
+2. **Lay out the wall:** pick 1, 4, 6, 9 or 16 cameras and choose which goes where.
+3. **TV schedule:** set when the TV goes off and on.
 
-Create an Integration API key in Protect and store it without it showing on screen:
+The same page shows how many tiles are playing, and can restart, upgrade and roll back. To pair another
+browser later, use "Show code on TV".
 
-```bash
-(umask 077; read -rsp "API key: " K && printf '%s\n' "$K" > ~/.config/pi-view/api-key)
-```
+The page is for your home network. It speaks plain HTTP, so the API key is not encrypted on its way to
+the Pi; do not expose port 8080 to the internet. If your computer is on a different subnet from the Pi,
+use the IP address (not the `.local` name) and allow port 8080 in your firewall.
 
-```bash
-python3 -I ~/pi-view/discover.py
-```
-
-Discovery only reads from Protect, and it finds streams that are already enabled there. Then start the wall:
-
-```bash
-systemctl --user restart pi-view
-```
+Settings are kept in `~/.config/pi-view/`; `config.example.json` shows the format if you would rather
+edit `config.json` by hand. Then run `systemctl --user restart pi-view`.
 
 ## Running it
 
@@ -97,8 +92,7 @@ installed packages; release notes will say if one needs it.
 
 ## TV on and off
 
-The TV goes off at 22:00 and on at 08:00. To change that, edit `OnCalendar` in the `pi-view-tv-*.timer`
-files in `~/.config/systemd/user/`, then run `systemctl --user daemon-reload`. A reboot while the TV is
+The TV goes off at 22:00 and on at 08:00 unless you change it on the web page. A reboot while the TV is
 meant to be off may wake it.
 
 ## Making a release

@@ -107,7 +107,16 @@ def playing():
 
 
 def configured():
-    return os.path.exists(f"{CONF}/config.json") and os.path.exists(f"{CONF}/streams.json")
+    """True once there is something for the wall to show."""
+    try:
+        with open(f"{CONF}/config.json") as f:
+            return bool(json.load(f).get("cameras")) and os.path.exists(f"{CONF}/streams.json")
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def has_web(path):
+    return os.path.exists(f"{path}/systemd/pi-view-web.service")
 
 
 def stop_wall():
@@ -129,7 +138,14 @@ def activate(target):
                 continue  # your on and off times are kept
             new_timers.append(name)
         shutil.copy(unit, f"{UNITS}/{name}")
+    web = f"{UNITS}/pi-view-web.service"
+    if not has_web(target) and os.path.exists(web):  # going back to a version without the web page
+        systemctl("disable", "--now", "pi-view-web.service")
+        os.remove(web)
     systemctl("daemon-reload")
+    if has_web(target):
+        systemctl("enable", "pi-view-web.service")
+        systemctl("restart", "pi-view-web.service")
     if new_timers:
         systemctl("enable", "--now", *new_timers)
     if os.path.exists(f"{target}/systemd/pi-view.service"):
@@ -141,7 +157,8 @@ def activate(target):
 def healthy(need):
     deadline = time.time() + WAIT
     while True:
-        if systemctl("is-active", "pi-view.service").stdout.strip() == "active" and playing() >= need:
+        web = not has_web(APP) or systemctl("is-active", "pi-view-web.service").stdout.strip() == "active"
+        if web and systemctl("is-active", "pi-view.service").stdout.strip() == "active" and playing() >= need:
             return True
         if time.time() > deadline:
             return False
@@ -153,7 +170,11 @@ def switch(target):
     before = playing() if old and os.path.exists(f"{old}/tiles.py") else 0
     activate(target)
     if not configured():
-        print(f"installed {version_of(target)}. Add your settings and run discover.py, then:\n  systemctl --user restart pi-view")
+        if has_web(target):
+            print(f"installed {version_of(target)}. Finish setup in a browser: http://<this Pi's address>:8080\n"
+                  "The TV shows the address and a code (after the reboot, on a new Pi).")
+        else:
+            print(f"installed {version_of(target)}. Add your settings and run discover.py, then:\n  systemctl --user restart pi-view")
     elif healthy(max(before, 1)):
         print(f"{version_of(target)} is running, {playing()} tiles playing")
     elif old and os.path.exists(f"{old}/systemd/pi-view.service"):

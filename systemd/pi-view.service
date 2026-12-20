@@ -1,5 +1,6 @@
 [Unit]
 Description=pi-view: camera wall
+Wants=pi-view-web.service
 # Skipped, not failed, until there are settings to run with.
 ConditionPathExists=%h/.config/pi-view/config.json
 ConditionPathExists=%h/.config/pi-view/streams.json

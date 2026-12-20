@@ -1,0 +1,10 @@
+[Unit]
+Description=pi-view: setup and status web page
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/pi-view/web.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
