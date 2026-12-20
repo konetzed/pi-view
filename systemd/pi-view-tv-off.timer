@@ -1,0 +1,9 @@
+[Unit]
+Description=pi-view: TV standby at 22:00:00 local time
+
+[Timer]
+OnCalendar=*-*-* 22:00:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+{
+  "console": "192.0.2.10",
+  "screen": [1920, 1080],
+  "grid": [3, 3],
+  "cameras": [
+    "Front Door",
+    "Driveway",
+    "Back Yard",
+    "Garage",
+    "Side Gate",
+    "Porch",
+    "Office",
+    "Hallway",
+    "Shop"
+  ],
+  "cec_device": "/dev/cec0",
+  "cec_address": "1.0.0.0"
+}

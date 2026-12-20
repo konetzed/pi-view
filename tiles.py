@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Edward Konetzko (konetzed)
+"""pi-view: a camera wall made of one mpv window per tile, under labwc.
+
+  tiles.py config                      write ~/.config/labwc/rc.xml (positions, no title bars)
+  tiles.py start <medium|low> <hwdec>  start one mpv per camera (hwdec: no | v4l2m2m-copy | auto-copy)
+  tiles.py stats [seconds]             CPU, temperature, throttling, decoder and dropped frames
+  tiles.py stop                        stop only the players this script started
+
+Settings come from ~/.config/pi-view/config.json, stream URLs from streams.json beside it
+(mode 600). The URLs are never printed.
+"""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+UID = os.getuid()
+RT = f"/run/user/{UID}"
+CONF = f"{HOME}/.config/pi-view"
+STREAMS = f"{CONF}/streams.json"
+DIR = f"{HOME}/.local/state/pi-view"
+PIDS = f"{DIR}/tiles.pids"
+LOGS = f"{DIR}/logs"
+IPC = f"{DIR}/ipc"
+
+# Your screen, grid and cameras: see config.example.json.
+try:
+    with open(f"{CONF}/config.json") as f:
+        CFG = json.load(f)
+    ORDER = CFG["cameras"]  # left to right, top to bottom; names as the recorder spells them
+except (OSError, ValueError, KeyError) as e:
+    sys.exit(f"cannot read {CONF}/config.json ({type(e).__name__}: {e}); start from config.example.json")
+
+W, H = CFG.get("screen", [1920, 1080])
+COLS, ROWS = CFG.get("grid", [3, 3])
+if not 0 < len(ORDER) <= COLS * ROWS:
+    sys.exit(f"config.json lists {len(ORDER)} cameras for a {COLS}x{ROWS} grid")
+TW = min(W // COLS, (H // ROWS) * 16 // 9)  # keep every tile 16:9 and the grid on the screen
+TH = TW * 9 // 16
+X0 = (W - COLS * TW) // 2  # centre the grid
+Y0 = (H - ROWS * TH) // 2
+DEFAULT_VARIANT = "rtsps+zc"  # encrypted stream, zero-copy decode
+os.makedirs(DIR, mode=0o700, exist_ok=True)
+
+
+def alive(pid):
+    """True only if the process is running. A finished child nobody has collected (a zombie) is NOT alive."""
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:  # collect it if it is our own finished child
+            return False
+    except ChildProcessError:
+        pass  # not our child: fall through to the state check
+    try:
+        state = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
+def config():
+    rules = ['    <windowRule identifier="pi-view-*">\n      <serverDecoration>no</serverDecoration>\n'
+             '      <skipTaskbar>yes</skipTaskbar>\n    </windowRule>']
+    for i in range(len(ORDER)):
+        x, y = X0 + (i % COLS) * TW, Y0 + (i // COLS) * TH
+        rules.append(
+            f'    <windowRule identifier="pi-view-{i + 1}">\n'
+            f'      <action name="MoveTo" x="{x}" y="{y}"/>\n'
+            f'      <action name="ResizeTo" width="{TW}" height="{TH}"/>\n'
+            f"    </windowRule>"
+        )
+    xml = '<?xml version="1.0"?>\n<labwc_config>\n  <windowRules>\n' + "\n".join(rules) + "\n  </windowRules>\n</labwc_config>\n"
+    d = f"{HOME}/.config/labwc"
+    os.makedirs(d, exist_ok=True)
+    path = f"{d}/rc.xml"
+    if os.path.exists(path):
+        os.replace(path, path + ".bak")
+    with open(path, "w") as f:
+        f.write(xml)
+    print("wrote", path)
+
+
+def wayland_display():
+    for n in sorted(os.listdir(RT)):
+        if n.startswith("wayland-") and not n.endswith(".lock"):
+            return n
+    sys.exit("no Wayland socket in %s: is labwc running on the console?" % RT)
+
+
+def launch(i, quality, hwdec, env, by_name):
+    """Start the player for tile i (0-based) and return its pid."""
+    cam = by_name[ORDER[i]]
+    url = cam["streams"].get(quality) or cam["streams"].get("low") or cam["streams"].get("medium")
+    # Optional per-tile experiment, read on every launch: ~/.local/state/pi-view/variants.json  {"2": "udp", "7": "rtsps"}
+    try:
+        variant = json.load(open(f"{DIR}/variants.json")).get(str(i + 1), DEFAULT_VARIANT)
+    except (FileNotFoundError, ValueError):
+        variant = DEFAULT_VARIANT
+    tokens = set(variant.split("+"))  # e.g. "rtsps+sw": rtsps = encrypted, sw = software decode, gpu = classic gpu video output
+    transport = "udp" if "udp" in tokens else "tcp"
+    extra = []
+    if "sw" in tokens:  # decode this tile on the CPU instead of the shared hardware decoder
+        hwdec = "no"
+    if "zc" in tokens:  # zero-copy: decoder buffers go straight to the compositor, no copy through CPU memory
+        hwdec = "v4l2m2m"
+        extra.append("--vo=dmabuf-wayland")
+    if "gpu" in tokens:  # the plain OpenGL output instead of the default (libplacebo/Vulkan) one
+        extra.append("--vo=gpu")
+    for t in tokens:  # "fps15": show at most 15 frames per second (drops frames before they are drawn)
+        if t.startswith("fps") and t[3:].isdigit():
+            extra.append(f"--vf=fps={int(t[3:])}")
+    if "med" in tokens:  # this tile uses the Medium stream (more frames per second on cameras whose Low stream is choppy)
+        url = cam["streams"].get("medium") or url
+    if "rtsps" in tokens:  # encrypted stream: TLS on 7441 with SRTP, as the console offers it
+        url = url.replace("rtsp://", "rtsps://", 1).replace(":7447/", ":7441/", 1) + "?enableSrtp"
+    cmd = [
+        "mpv", f"--wayland-app-id=pi-view-{i + 1}", f"--title=pi-view-{i + 1}",
+        "--no-terminal", "--no-audio", "--no-osc", "--no-input-default-bindings",
+        "--profile=low-latency", "--cache=no", f"--demuxer-lavf-o=rtsp_transport={transport}",
+        f"--hwdec={hwdec}", f"--geometry={TW}x{TH}", "--keepaspect=yes",
+        f"--input-ipc-server={IPC}/t{i + 1}.sock",
+        f"--log-file={LOGS}/t{i + 1}.log", "--msg-level=all=info,vd=v,vo=v",
+        *extra,
+        url,
+    ]
+    return subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True).pid
+
+
+def setup():
+    data = json.load(open(STREAMS))
+    by_name = {c["name"].strip(): c for c in data["cameras"]}
+    missing = [n for n in ORDER if not by_name.get(n, {}).get("streams")]
+    if missing:
+        sys.exit("no stream for: %s (check the names in config.json, or run discover.py again)" % ", ".join(missing))
+    os.makedirs(LOGS, mode=0o700, exist_ok=True)
+    os.makedirs(IPC, mode=0o700, exist_ok=True)
+    env = dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=wayland_display())
+    return by_name, env
+
+
+def start(quality, hwdec):
+    by_name, env = setup()
+    pids = []
+    for i in range(len(ORDER)):
+        pids.append(launch(i, quality, hwdec, env, by_name))
+        time.sleep(0.6)  # stagger so the console is not hit with nine setups at once
+    with open(PIDS, "w") as f:
+        f.write("\n".join(map(str, pids)))
+    print(f"started {len(pids)} players: quality={quality} hwdec={hwdec}")
+
+
+def restart(n, quality, hwdec):
+    """Restart tile n (1-based), killing its old player first if it is still there."""
+    by_name, env = setup()
+    pids = [int(x) for x in open(PIDS).read().split()]
+    old = pids[n - 1]
+    if alive(old):
+        os.kill(old, signal.SIGTERM)
+        time.sleep(1)
+    pids[n - 1] = launch(n - 1, quality, hwdec, env, by_name)
+    with open(PIDS, "w") as f:
+        f.write("\n".join(map(str, pids)))
+    print(f"restarted tile {n} ({ORDER[n - 1]}): quality={quality} hwdec={hwdec}")
+
+
+WATCH_PID = f"{DIR}/watch.pid"
+DROPS = f"{DIR}/drops.log"
+TV_OFF = f"{DIR}/tv-off"  # exists while tv.py has put the TV in standby
+
+
+def watch(quality, hwdec):
+    """Supervisor: restart any tile whose player has ended, log each drop, back off if one keeps failing."""
+    by_name, env = setup()
+    with open(WATCH_PID, "w") as f:
+        f.write(str(os.getpid()))
+    last_start = {}   # tile -> time of last (re)start
+    fails = {}        # tile -> consecutive quick failures
+    btime = next(int(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime"))
+    for i, pid in enumerate(int(x) for x in open(PIDS).read().split()):
+        try:  # when the player already running for this tile actually started
+            ticks = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+            last_start[i] = btime + ticks / os.sysconf("SC_CLK_TCK")
+        except Exception:
+            last_start[i] = time.time()
+    pending = {}      # tile -> time at which to restart it (restarts never block detection of other drops)
+    # Stall detection: a player that is alive but whose stream clock (mpv time-pos) has stopped is stuck.
+    STALL_EVERY, STALL_AFTER, STALL_WARMUP = 5, 20, 20   # seconds: check interval, no-progress limit, grace after start
+    last_pos, moved_at = {}, {}   # tile -> last time-pos seen / when it last changed
+    next_check = {}               # tile -> when to query it next
+    term_at = {}                  # tile -> when we sent SIGTERM to a stalled player (SIGKILL follows if it lingers)
+    while True:
+        try:
+            pids = [int(x) for x in open(PIDS).read().split()]
+        except Exception:
+            time.sleep(1)
+            continue
+        now = time.time()
+        changed = False
+        for i, pid in enumerate(pids):
+            if i in pending:
+                continue
+            if alive(pid):
+                if now - last_start.get(i, 0) > 120:
+                    fails[i] = 0  # it has stayed up for two minutes: forget earlier failures
+                if i in term_at:
+                    if now - term_at[i] > 5:  # ignored SIGTERM: force it
+                        os.kill(pid, signal.SIGKILL)
+                        term_at[i] = float("inf")
+                elif os.path.exists(TV_OFF):
+                    moved_at[i] = now  # TV is off on purpose: no stall checks, and a fresh grace period when it wakes
+                elif now >= next_check.get(i, 0) and now - last_start.get(i, 0) > STALL_WARMUP:
+                    next_check[i] = now + STALL_EVERY
+                    pos = ipc_get(i + 1, "time-pos")
+                    if isinstance(pos, (int, float)) and pos != last_pos.get(i):
+                        last_pos[i] = pos
+                        moved_at[i] = now  # the stream clock moved, so frames are flowing
+                    elif now - max(moved_at.get(i, 0), last_start.get(i, 0)) >= STALL_AFTER:
+                        idle = now - max(moved_at.get(i, 0), last_start.get(i, 0))
+                        with open(DROPS, "a") as f:
+                            f.write(f"{time.strftime('%H:%M:%S')} tile {i + 1} {ORDER[i]} STALLED (no video progress for {idle:.0f}s); stopping player\n")
+                        os.kill(pid, signal.SIGTERM)
+                        term_at[i] = now
+                continue
+            up = now - last_start.get(i, now)
+            fails[i] = fails.get(i, 0) + 1 if up < 60 else 1
+            delay = min(3 * 2 ** (fails[i] - 1), 60)
+            if i in term_at:
+                del term_at[i]  # the stall was already logged; this is just the player we stopped
+            else:
+                with open(DROPS, "a") as f:  # logged the moment the drop is seen, not after the restart delay
+                    f.write(f"{time.strftime('%H:%M:%S')} tile {i + 1} {ORDER[i]} ended after {up:.0f}s; restart in {delay}s\n")
+            pending[i] = now + delay
+        for i, when in list(pending.items()):
+            if now >= when:
+                pids[i] = launch(i, quality, hwdec, env, by_name)
+                last_start[i] = time.time()
+                moved_at[i] = last_start[i]
+                last_pos.pop(i, None)
+                del pending[i]
+                changed = True
+        if changed:
+            tmp = PIDS + ".tmp"
+            with open(tmp, "w") as f:
+                f.write("\n".join(map(str, pids)))
+            os.replace(tmp, PIDS)
+        time.sleep(1)
+
+
+SAMPLE_PID = f"{DIR}/sample.pid"
+SAMPLES = f"{DIR}/samples.log"
+
+
+def meminfo(key):
+    for line in open("/proc/meminfo"):
+        if line.startswith(key + ":"):
+            return int(line.split()[1]) // 1024  # MB
+    return -1
+
+
+def rss_mb(pids):
+    kb = 0
+    for pid in pids:
+        try:
+            kb += next(int(l.split()[1]) for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS"))
+        except Exception:
+            pass
+    return kb // 1024
+
+
+def sample(interval):
+    """Append one line every `interval` seconds: live tiles, average CPU, memory, temperature, throttling."""
+    with open(SAMPLE_PID, "w") as f:
+        f.write(str(os.getpid()))
+    t0, i0 = cpu_sample()
+    while True:
+        time.sleep(interval)
+        t1, i1 = cpu_sample()
+        busy = 100 * (1 - (i1 - i0) / (t1 - t0))
+        t0, i0 = t1, i1
+        try:
+            pids = [int(x) for x in open(PIDS).read().split()]
+        except Exception:
+            pids = []
+        live = [p for p in pids if alive(p)]
+        temp = vc("measure_temp").replace("temp=", "").replace("'C", "")
+        with open(SAMPLES, "a") as f:
+            f.write(
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} alive={len(live)}/{len(pids)} cpu={busy:.0f}% "
+                f"mem_avail={meminfo('MemAvailable')}MB mpv_rss={rss_mb(live)}MB temp={temp}C "
+                f"throttled={vc('get_throttled').replace('throttled=', '')}\n"
+            )
+
+
+def stop():
+    try:
+        os.kill(int(open(SAMPLE_PID).read()), signal.SIGTERM)
+        os.remove(SAMPLE_PID)
+        print("stopped sampler")
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        pass
+    try:  # stop the supervisor first so it does not restart what we are about to stop
+        os.kill(int(open(WATCH_PID).read()), signal.SIGTERM)
+        os.remove(WATCH_PID)
+        print("stopped supervisor")
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        pass
+    try:
+        pids = [int(x) for x in open(PIDS).read().split()]
+    except FileNotFoundError:
+        return print("no pid file; nothing started by this script")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    os.remove(PIDS)
+    print("stopped", len(pids), "players")
+
+
+def ipc_get(i, prop):
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(2)
+        s.connect(f"{IPC}/t{i}.sock")
+        s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 7}) + "\n").encode())
+        buf = b""
+        while True:
+            buf += s.recv(4096)
+            for line in buf.split(b"\n"):
+                if line.startswith(b"{") and b'"request_id"' in line:
+                    r = json.loads(line)
+                    return r.get("data") if r.get("error") == "success" else None
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def cpu_sample():
+    t = list(map(int, open("/proc/stat").readline().split()[1:]))
+    return sum(t), t[3] + t[4]  # total, idle(+iowait)
+
+
+def proc_ticks(pids):
+    n = 0
+    for pid in pids:
+        try:
+            f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+            n += int(f[11]) + int(f[12])
+        except Exception:
+            pass
+    return n
+
+
+def vc(*a):
+    try:
+        return subprocess.check_output(["vcgencmd", *a], text=True).strip()
+    except Exception:
+        return "?"
+
+
+def stats(seconds):
+    pids = [int(x) for x in open(PIDS).read().split()]
+    live = [p for p in pids if alive(p)]
+    t0, i0 = cpu_sample()
+    p0 = proc_ticks(live)
+    time.sleep(seconds)
+    t1, i1 = cpu_sample()
+    p1 = proc_ticks(live)
+    busy = 100 * (1 - (i1 - i0) / (t1 - t0))
+    mpv_cores = (p1 - p0) / (t1 - t0) * os.cpu_count()  # in cores' worth of CPU time
+    print(f"players alive: {len(live)}/{len(pids)}   window {seconds}s")
+    print(f"total CPU busy: {busy:.0f}% of {os.cpu_count()} cores   mpv total: {mpv_cores:.2f} cores")
+    print(f"temp: {vc('measure_temp')}   throttled: {vc('get_throttled')}   arm clock: {vc('measure_clock', 'arm')}")
+    print(f"{'tile':<5}{'camera':<28}{'video':<10}{'codec':<8}{'hwdec':<16}{'fps':<7}{'dec-drop':<9}{'vo-drop':<8}")
+    for i, name in enumerate(ORDER, 1):
+        w, h = ipc_get(i, "width"), ipc_get(i, "height")
+        fps = ipc_get(i, "estimated-vf-fps")
+        print(
+            f"{i:<5}{name[:27]:<28}{(f'{w}x{h}' if w else '-'):<10}"
+            f"{str(ipc_get(i, 'video-codec') or '-').split(' ')[0][:7]:<8}{str(ipc_get(i, 'hwdec-current')):<16}"
+            f"{(f'{fps:.1f}' if isinstance(fps, (int, float)) else '-'):<7}"
+            f"{str(ipc_get(i, 'decoder-frame-drop-count')):<9}{str(ipc_get(i, 'frame-drop-count')):<8}"
+        )
+
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "config":
+    config()
+elif cmd == "start":
+    start(sys.argv[2], sys.argv[3])
+elif cmd == "restart":
+    restart(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+elif cmd == "watch":
+    watch(sys.argv[2], sys.argv[3])
+elif cmd == "sample":
+    sample(int(sys.argv[2]) if len(sys.argv) > 2 else 300)
+elif cmd == "stop":
+    stop()
+elif cmd == "stats":
+    stats(int(sys.argv[2]) if len(sys.argv) > 2 else 10)
+else:
+    sys.exit(__doc__)

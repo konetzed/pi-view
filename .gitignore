@@ -1,0 +1,6 @@
+__pycache__/
+*.log
+# settings and secrets live in ~/.config/pi-view, never in the repo
+config.json
+streams.json
+api-key

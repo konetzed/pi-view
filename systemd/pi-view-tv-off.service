@@ -1,0 +1,6 @@
+[Unit]
+Description=pi-view: TV standby over HDMI-CEC
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/pi-view/tv.py off
