@@ -2,6 +2,15 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.3
+- If the Pi's video decoder crashes and the wall stays down, the Pi saves a debug bundle and restarts itself
+- Debug bundles for asking for help: logs and tile states with addresses and keys removed, and each camera labelled
+- A "Problems and debug" section on the page, and a notice after the Pi restarted itself
+- One `pi-view` command for everything in a shell, with help for each command
+- `pi-view check` looks for a new release without installing it
+- A TV schedule option to stop the cameras while the TV is off (off unless you tick it)
+- Run install.sh again to let the Pi restart itself (it adds one rule, for that one command)
+
 ## 0.3.2
 - A notice after an upgrade or rollback, with what changed and a Reload button
 - A "Check for updates" button, and the reason when a check fails

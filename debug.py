@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Edward Konetzko (konetzed)
+"""pi-view debug bundles, and the record of what went wrong with the Pi.
+
+  debug.py bundle [--no-names]   save a debug bundle (a zip) and print where it is
+  debug.py problems              list what pi-view has noticed, and what it did about it
+  debug.py restart-check         say whether this Pi may restart itself
+
+These are what "pi-view debug", "pi-view problems" and "pi-view restart-check" run.
+
+A bundle holds logs, kernel messages and the state of every tile, for finding out why the wall misbehaved. Every stream
+address, key, network address and name in it is replaced by a label such as <url cam3>, so it is safe to post. cameras.txt
+says which camera each label is; leave that file out (or use --no-names) to keep the camera names to yourself.
+"""
+import contextlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.path.expanduser("~")
+CONF = f"{HOME}/.config/pi-view"
+STATE = f"{HOME}/.local/state/pi-view"
+REPORTS = f"{STATE}/reports"
+PROBLEMS = f"{STATE}/problems.json"
+CURSOR = f"{STATE}/kernel-seen"
+KEEP_BUNDLES = 12
+KEEP_PROBLEMS = 50
+REBOOT = ["/usr/bin/systemctl", "reboot"]
+FORCE = ["/usr/bin/systemctl", "reboot", "--force", "--force"]
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_private(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())  # a restart may follow at once
+    os.replace(path + ".tmp", path)
+
+
+# ---- hiding what must not leave the Pi
+
+URL = re.compile(r"""[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>)\]]+""")
+OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+IPV4 = re.compile(rf"(?<![\w.]){OCTET}(?:\.{OCTET}){{3}}(?![\w.])")
+MAC = re.compile(r"(?i)(?<![\w:-])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![\w:-])")
+IPV6 = re.compile(r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){1,7}:?(?:[0-9a-f]{1,4}:?){0,6}(?![\w:])")
+
+
+class Mask:
+    """Replaces what identifies this installation. Cameras become cam<tile>, or other<n> if they are not on the wall."""
+
+    def __init__(self, home=HOME):
+        self.home = home
+        self.user = os.path.basename(home.rstrip("/"))
+        self.host = socket.gethostname()
+        streams = read_json(f"{CONF}/streams.json", {}).get("cameras", [])
+        tiles = [str(n) for n in (read_json(f"{CONF}/config.json", {}).get("cameras") or [])]
+        self.label, self.names, self.tokens = {}, {}, {}
+        others = 0
+        for cam in streams:
+            name = str(cam.get("name", "")).strip()
+            if name in tiles:
+                label = f"cam{tiles.index(name) + 1}"
+            else:
+                others += 1
+                label = f"other{others}"
+            self.label[name] = label
+            if name:
+                self.names[name] = label
+            for url in (cam.get("streams") or {}).values():
+                token = str(url).split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+                if len(token) >= 8:
+                    self.tokens[token] = label
+        try:
+            with open(f"{CONF}/api-key") as f:
+                self.key = f.read().strip()
+        except OSError:
+            self.key = ""
+
+    def url(self, m):
+        label = next((lab for token, lab in self.tokens.items() if token in m.group(0)), "")
+        return f"<url {label}>" if label else "<url>"
+
+    def text(self, s):
+        s = URL.sub(self.url, s)
+        for token, label in self.tokens.items():
+            s = s.replace(token, f"<key {label}>")
+        if len(self.key) >= 8:
+            s = s.replace(self.key, "<api-key>")
+        s = IPV4.sub("<ip>", s)
+        s = MAC.sub("<mac>", s)
+        s = IPV6.sub(lambda m: "<ip6>" if "::" in m.group(0) or m.group(0).count(":") >= 5 else m.group(0), s)
+        if self.home and self.home != "/":
+            s = s.replace(self.home, "~")
+        if self.user:
+            s = re.sub(rf"(?<![\w-]){re.escape(self.user)}@", "<user>@", s)
+        if self.host:
+            s = re.sub(rf"(?<![\w-]){re.escape(self.host)}(?![\w-])", "<host>", s)
+        for name in sorted(self.names, key=len, reverse=True):
+            s = s.replace(name, self.names[name])
+        return s
+
+    def leaks(self, s):
+        """What is still in the text that should not be: an empty list means it is clean."""
+        found = []
+        if "://" in s:
+            found.append("an address")
+        found += [f"a stream key ({label})" for token, label in self.tokens.items() if token in s]
+        if len(self.key) >= 8 and self.key in s:
+            found.append("the API key")
+        if IPV4.search(s):
+            found.append("an IP address")
+        if MAC.search(s):
+            found.append("a MAC address")
+        found += [f"the name of {label}" for name, label in self.names.items() if name in s]
+        return found
+
+
+# ---- reading the machine
+
+def run(cmd, timeout=5):
+    """What a command printed, or a note saying why it printed nothing. Never raises."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"(could not run {cmd[0]}: {type(e).__name__})\n"
+    out = r.stdout if r.stdout.strip() else r.stderr
+    return out if out.strip() else f"({cmd[0]} printed nothing)\n"
+
+
+def tail(path, lines, skip=None):
+    """The last lines of a file, leaving out the ones that match skip."""
+    try:
+        with open(path, errors="replace") as f:
+            return "".join([l for l in f.readlines() if not (skip and skip.search(l))][-lines:]) or "(empty)\n"
+    except OSError:
+        return "(not there)\n"
+
+
+def boot_id():
+    with contextlib.suppress(OSError), open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
+    return ""
+
+
+CHATTER = re.compile(r"\]\[ipc_\d+\]")  # a player's note of every status check, which is most of its log
+
+
+def kernel_lines():
+    """[(seconds since boot, text)] from the kernel's log, the same on any Pi whichever way it lets us read it."""
+    for cmd in (["dmesg"], ["journalctl", "-k", "-b", "-o", "short-monotonic", "--no-pager"], ["sudo", "-n", "dmesg"]):
+        out = run(cmd, 30)
+        found = [(float(m.group(1)), m.group(2)) for m in (re.match(r"\[\s*(\d+\.\d+)\]\s*(.*)", l) for l in out.splitlines()) if m]
+        if found:
+            return found
+    return []
+
+
+def tile_state(n, props=("width", "height", "video-codec", "hwdec-current", "estimated-vf-fps",
+                          "decoder-frame-drop-count", "frame-drop-count", "time-pos")):
+    """Ask tile n's player about itself through its control socket."""
+    out = {}
+    for prop in props:
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(1.5)
+                s.connect(f"{STATE}/ipc/t{n}.sock")
+                s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 7}) + "\n").encode())
+                buf = b""
+                while True:
+                    buf += s.recv(4096)
+                    line = next((l for l in buf.split(b"\n") if l.startswith(b"{") and b'"request_id"' in l), None)
+                    if line:
+                        r = json.loads(line)
+                        out[prop] = r.get("data") if r.get("error") == "success" else None
+                        break
+        except (OSError, ValueError):
+            out[prop] = None
+            if prop == "width":
+                break  # nothing is answering: do not wait for each of the others
+    return out
+
+
+def legend():
+    """One line per camera: its label, tile, name, picture size and how it is shown."""
+    cfg = read_json(f"{CONF}/config.json", {})
+    streams = {str(c.get("name", "")).strip(): c for c in read_json(f"{CONF}/streams.json", {}).get("cameras", [])}
+    tiles = [str(n) for n in (cfg.get("cameras") or [])]
+    fit = set(cfg.get("fit") or [])
+    mask = Mask()
+    rows = []
+    for i, name in enumerate(tiles, 1):
+        if not name:
+            continue
+        size = streams.get(name, {}).get("size") or ["?", "?"]
+        rows.append(f"{mask.label.get(name, '?')} | tile {i} | {name} | {size[0]}x{size[1]} | {'Fit' if name in fit else 'Fill'}")
+    for name, label in mask.label.items():
+        if name and name not in tiles:
+            rows.append(f"{label} | not on the wall | {name} | |")
+    return rows
+
+
+def sanitized_config():
+    cfg = read_json(f"{CONF}/config.json", {})
+    keep = {k: cfg[k] for k in ("layout", "grid", "screen", "autoRestart") if k in cfg}
+    keep["tiles"] = [("cam%d" % i if n else "") for i, n in enumerate(cfg.get("cameras") or [], 1)]
+    keep["fit"] = sorted(Mask().label.get(n, "?") for n in cfg.get("fit") or [])
+    return json.dumps(keep, indent=1) + "\n"
+
+
+def summary(reason):
+    version = tail(f"{HERE}/VERSION", 1).strip()
+    model = ""
+    with contextlib.suppress(OSError), open("/proc/device-tree/model", "rb") as f:
+        model = f.read().decode(errors="replace").strip("\0 \n")
+    os_name = next((l.split("=", 1)[1].strip('"\n') for l in tail("/etc/os-release", 20).splitlines() if l.startswith("PRETTY_NAME=")), "?")
+    lines = [
+        f"reason: {reason}",
+        f"time: {time.strftime('%F %T %Z')}",
+        f"pi-view: {version}",
+        f"pi: {model}",
+        f"os: {os_name}",
+        f"kernel: {run(['uname', '-r']).strip()}",
+        f"uptime: {run(['uptime', '-p']).strip()}",
+        f"load: {tail('/proc/loadavg', 1).strip()}",
+        f"temperature and throttling: {run(['vcgencmd', 'measure_temp']).strip()}  {run(['vcgencmd', 'get_throttled']).strip()}",
+        f"mpv: {(run(['mpv', '--version']).splitlines() or ['?'])[0]}",
+        "",
+        run(["free", "-m"]).rstrip(),
+        run(["df", "-h", "/"]).rstrip(),
+        "",
+        "services: " + "  ".join(f"{u}={run(['systemctl', '--user', 'is-active', u + '.service']).strip()}"
+                                 for u in ("pi-view", "pi-view-web")),
+        "tv off now: " + ("yes" if os.path.exists(f"{STATE}/tv-off") else "no"),
+        "",
+        "tiles now:",
+    ]
+    cfg = read_json(f"{CONF}/config.json", {})
+    for i, name in enumerate(cfg.get("cameras") or [], 1):
+        if name:
+            lines.append(f"  cam{i}: " + json.dumps(tile_state(i)))
+    return "\n".join(lines) + "\n"
+
+
+def parts(reason):
+    """Every file of a bundle as (name, text), before anything is hidden."""
+    cfg = read_json(f"{CONF}/config.json", {})
+    kernel = "".join(f"[{ts:10.3f}] {text}\n" for ts, text in kernel_lines()[-2500:]) or "(could not read the kernel log)\n"
+    trouble = re.compile(r"(?i)oops|bug:|call trace|unable to handle|mutex fail|thrott|under-?voltage|out of memory|"
+                         r"oom-kill|i/o error|ext4-fs.*error|(?:vchiq|mmal|codec|v4l2|rpivid|usb|mmc\d?).*(?:fail|error|time ?out|reset)")
+    out = [
+        ("summary.txt", summary(reason)),
+        ("cameras.txt", "label | tile | name | picture | shown\n" + "\n".join(legend()) + "\n"),
+        ("config.txt", sanitized_config()),
+        ("kernel-problems.txt", "".join(l + "\n" for l in kernel.splitlines() if trouble.search(l)) or "(none)\n"),
+        ("kernel.log", kernel),
+        ("services.log", run(["journalctl", "-b", "--no-pager", "-n", "400", "_SYSTEMD_USER_UNIT=pi-view.service", "+",
+                              "_SYSTEMD_USER_UNIT=pi-view-web.service", "+", "_SYSTEMD_USER_UNIT=pi-view-update.service"], 30)),
+        ("drops.log", tail(f"{STATE}/drops.log", 500)),
+        ("samples.log", tail(f"{STATE}/samples.log", 300)),
+        ("update.log", tail(f"{STATE}/update.log", 100)),
+        ("tv.log", tail(f"{STATE}/tv.log", 100)),
+        ("problems.txt", describe(problems()) or "(none)\n"),
+        ("drivers.txt", run(["sh", "-c", "lsmod | grep -E 'bcm2835|v4l2|vc4|rpivid|videodev'; ls /dev/video* 2>&1"])),
+    ]
+    for i, name in enumerate(cfg.get("cameras") or [], 1):
+        if name:
+            out.append((f"players/cam{i}.log", tail(f"{STATE}/logs/t{i}.log", 200, CHATTER)))
+    out.insert(0, ("README.txt", readme(reason)))
+    return out
+
+
+def readme(reason):
+    return (
+        "pi-view debug bundle\n\n"
+        f"Made {time.strftime('%F %T %Z')}. Reason: {reason}.\n\n"
+        "Stream addresses, keys, network addresses, MAC addresses and the Pi's host and user names have been replaced\n"
+        "by labels, so this is safe to post. A camera shows up as cam<tile number>, e.g. <url cam3> is a stream address\n"
+        "of the camera on tile 3. cameras.txt says which camera each label is; delete that file before sharing if you\n"
+        "want to keep your camera names private.\n\n"
+        "summary.txt        the Pi, its load and temperature, and what every tile's player says about itself\n"
+        "kernel-problems.txt  the kernel messages most likely to matter (the full log is kernel.log)\n"
+        "drops.log          each time a tile stopped, stalled or was restarted\n"
+        "players/           the end of each tile's player log\n"
+        "problems.txt       crashes and restarts pi-view has recorded\n")
+
+
+def build(reason="asked for", names=True):
+    """Write a bundle to REPORTS and return its path. Raises RuntimeError rather than write one that gives anything away."""
+    mask = Mask()
+    os.makedirs(REPORTS, mode=0o700, exist_ok=True)
+    files = []
+    for name, text in parts(reason):
+        if name == "cameras.txt":  # the one file that says which camera is which, so it keeps the names
+            shown = text if names else blank_names(text) + "\n"
+            problems_found = mask.leaks(mask.text(blank_names(text)))
+        else:
+            shown = mask.text(text)
+            problems_found = mask.leaks(shown)
+        if problems_found:
+            raise RuntimeError(f"{name} still holds {', '.join(problems_found)}; no bundle was made")
+        files.append((name, shown))
+    slug = re.sub(r"[^a-z0-9]+", "-", reason.lower()).strip("-")[:30] or "bundle"
+    path = f"{REPORTS}/pi-view-debug-{time.strftime('%Y%m%d-%H%M%S')}-{slug}.zip"
+    with zipfile.ZipFile(path + ".tmp", "w", zipfile.ZIP_DEFLATED) as z:
+        for name, text in files:
+            z.writestr(name, text)
+    os.chmod(path + ".tmp", 0o600)
+    os.replace(path + ".tmp", path)
+    prune()
+    return path
+
+
+def blank_name(line):
+    cells = line.split(" | ")
+    if len(cells) >= 3 and cells[0] != "label":
+        cells[2] = "(left out)"
+    return " | ".join(cells)
+
+
+def blank_names(text):
+    return "\n".join(blank_name(l) for l in text.splitlines())
+
+
+def without_names(path):
+    """The bytes of a copy of a bundle with the camera names left out of cameras.txt."""
+    import io
+    out = io.BytesIO()
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "cameras.txt":
+                data = (blank_names(data.decode()) + "\n").encode()
+            dst.writestr(item.filename, data)
+    return out.getvalue()
+
+
+def bundles():
+    with contextlib.suppress(OSError):
+        return sorted((n for n in os.listdir(REPORTS) if n.endswith(".zip")), reverse=True)
+    return []
+
+
+def prune():
+    for old in bundles()[KEEP_BUNDLES:]:
+        with contextlib.suppress(OSError):
+            os.remove(f"{REPORTS}/{old}")
+
+
+# ---- what went wrong, and what was done about it
+
+def problems():
+    data = read_json(PROBLEMS, [])
+    return data if isinstance(data, list) else []
+
+
+def record(kind, summary_text, action, note, bundle=None):
+    item = {"at": int(time.time()), "kind": kind, "summary": summary_text, "action": action, "note": note,
+            "bundle": os.path.basename(bundle) if bundle else None, "boot": boot_id()}
+    write_private(PROBLEMS, json.dumps((problems() + [item])[-KEEP_PROBLEMS:], indent=1))
+    return item
+
+
+def describe(items):
+    return "".join(f"{time.strftime('%F %T', time.localtime(p['at']))}  {p['summary']}  ->  {p['note']}\n" for p in items)
+
+
+# Kernel messages that mean the video decoder driver has failed (the Pi 4 has crashed this way as players closed).
+OOPS = re.compile(r"Oops|Unable to handle kernel|Internal error|kernel BUG|BUG:|Call trace", re.I)
+DRIVER = re.compile(r"bcm2835[-_](?:codec|mmal)\w*|mmal\w*|vchiq\w*|rpivid|v4l2\w*|vc_sm\w*|buffer_from_host", re.I)
+STUCK = re.compile(r"Mutex fail|(?:vchiq|mmal).*(?:time(?:d )?out|failed)", re.I)
+
+
+def classify(lines):
+    """(kind, what happened) if these new kernel lines show the video decoder driver failing, else None."""
+    texts = [t for _, t in lines]
+    if any(OOPS.search(t) for t in texts):
+        for t in texts:
+            m = DRIVER.search(t)
+            if m:
+                return "decoder-crash", f"The kernel reported an error in the video decoder driver ({m.group(0)})"
+    stuck = sum(bool(STUCK.search(t)) for t in texts)
+    if stuck >= 3:
+        return "decoder-stuck", f"The video decoder driver reported {stuck} errors in a row"
+    return None
+
+
+def new_fault():
+    """Look at the kernel messages that appeared since the last look. Returns classify's answer."""
+    seen = read_json(CURSOR, {})
+    after = seen.get("at", 0) if seen.get("boot") == boot_id() else 0
+    lines = kernel_lines()
+    fresh = [(ts, t) for ts, t in lines if ts > after]
+    if lines:
+        write_private(CURSOR, json.dumps({"boot": boot_id(), "at": max(ts for ts, _ in lines)}))
+    return classify(fresh) if fresh else None
+
+
+def may_restart(history, now=None):
+    """(True, "") or (False, why not): never twice in half an hour, nor more than three times in a day."""
+    now = now or time.time()
+    done = [p["at"] for p in history if p.get("action") == "restarted"]
+    if any(now - at < 1800 for at in done):
+        return False, "The Pi already restarted itself less than half an hour ago, so it was not restarted again."
+    if sum(now - at < 86400 for at in done) >= 3:
+        return False, "The Pi has restarted itself three times today, so it was not restarted again."
+    return True, ""
+
+
+def can_restart():
+    """True if this user may restart the Pi without a password (install.sh sets that up)."""
+    r = subprocess.run(["sudo", "-n", "-l", *REBOOT], capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def restart_pi(sleep=time.sleep):
+    """Restart the Pi, and force it if the ordinary restart has not happened a minute later."""
+    r = subprocess.run(["sudo", "-n", *REBOOT], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False
+    sleep(60)  # still running: the shutdown is stuck, as it was after the decoder crash
+    subprocess.run(["sudo", "-n", *FORCE], capture_output=True, text=True)
+    return True
+
+
+def react(kind, what, wall, tv_off, restart=restart_pi, wait=time.sleep, now=time.time):
+    """A decoder fault was seen. Save a bundle, then restart the Pi only if the wall is really not working.
+
+    wall() returns (tiles playing, tiles expected). Both of two looks, 15 seconds apart, must be bad."""
+    cfg = read_json(f"{CONF}/config.json", {})
+    bad = True
+    for look in range(2):
+        playing, total = wall()
+        bad = bad and total > 0 and playing * 2 < total
+        if look == 0:
+            wait(15)
+    bundle = build(kind)
+    if not bad:
+        note, action = "The wall kept playing, so nothing was restarted.", "kept"
+    elif tv_off():
+        note, action = "The TV was off, so nothing was restarted.", "tv-off"
+    elif cfg.get("autoRestart", True) is False:
+        note, action = "Restarting the Pi automatically is switched off.", "disabled"
+    elif not can_restart():
+        note, action = "This Pi is not allowed to restart itself yet. Run install.sh again to allow it.", "not-allowed"
+    else:
+        ok, why = may_restart(problems(), now())
+        note, action = (f"Most tiles had stopped, so the Pi was restarted ({playing} of {total} were playing).", "restarted") \
+            if ok else (why, "limit")
+    record(kind, what, action, note, bundle)
+    if action == "restarted":
+        restart()
+    return action
+
+
+def stalled_wall(total, history, now=None):
+    """True if a bundle should be saved because most of the wall stalled at once and nothing else explains it."""
+    now = now or time.time()
+    return total >= 2 and not any(p.get("kind") == "wall-stalled" and now - p["at"] < 1800 for p in history)
+
+
+def main(args):
+    if args[:1] == ["bundle"] and args[1:] in ([], ["--no-names"]):
+        try:
+            print(build("asked for", names=not args[1:]))
+        except RuntimeError as e:
+            sys.exit(f"pi-view: {e}")
+    elif args == ["problems"]:
+        print(describe(problems()) or "Nothing has gone wrong that pi-view noticed.", end="")
+    elif args == ["restart-check"]:
+        print("This Pi may restart itself." if can_restart() else "This Pi may not restart itself yet: run install.sh again.")
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

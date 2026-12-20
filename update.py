@@ -3,6 +3,7 @@
 # Copyright (C) 2026 Edward Konetzko (konetzed)
 """Install, upgrade or roll back pi-view from its GitHub releases.
 
+  update.py check       say whether a newer release exists, without installing it
   update.py             install the newest release
   update.py v0.2.0      install that release
   update.py rollback    go back to the version that was running before
@@ -11,6 +12,7 @@
 ~/pi-view is a link to the version in use. Settings, the API key and logs live elsewhere and are not touched.
 If the new version plays fewer tiles than the old one did, the old one is put back.
 """
+import contextlib
 import glob
 import io
 import json
@@ -22,11 +24,13 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 REPO = "konetzed/pi-view"
 HOME = os.path.expanduser("~")
 APP = f"{HOME}/pi-view"
+COMMAND = f"{HOME}/.local/bin/pi-view"  # on the PATH of a new login shell, because Pi OS adds ~/.local/bin when it exists
 STORE = f"{HOME}/.local/share/pi-view"
 RELEASES = f"{STORE}/releases"
 PREVIOUS = f"{STORE}/previous"
@@ -73,6 +77,8 @@ def unpack(tag):
         for script in glob.glob(f"{source}/*.py"):
             with open(script) as f:
                 compile(f.read(), script, "exec")
+        with contextlib.suppress(OSError):
+            os.chmod(f"{source}/pi-view", 0o755)
         os.rename(source, target)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -85,6 +91,18 @@ def link(path, target):
         os.remove(tmp)
     os.symlink(target, tmp)
     os.replace(tmp, path)
+
+
+def link_command():
+    """Make "pi-view" a command: ~/.local/bin/pi-view points at the script in ~/pi-view, so it follows upgrades."""
+    if not os.path.exists(f"{APP}/pi-view"):  # a version from before the command
+        return
+    if os.path.islink(COMMAND) and os.readlink(COMMAND) == f"{APP}/pi-view":
+        return
+    if os.path.lexists(COMMAND) and not os.path.islink(COMMAND):  # something of yours with that name
+        return
+    os.makedirs(os.path.dirname(COMMAND), exist_ok=True)
+    link(COMMAND, f"{APP}/pi-view")
 
 
 def adopt():
@@ -129,6 +147,7 @@ def activate(target):
     """Point ~/pi-view at a stored version, install its units and start it."""
     stop_wall()
     link(APP, target)
+    link_command()
     os.makedirs(UNITS, exist_ok=True)
     new_timers = []
     for unit in sorted(glob.glob(f"{target}/systemd/*")):
@@ -154,7 +173,18 @@ def activate(target):
             systemctl("restart", "pi-view.service")
 
 
+def cameras_stopped():
+    """True while the TV is off and the settings say the cameras stay stopped until it wakes."""
+    try:
+        with open(f"{HOME}/.config/pi-view/config.json") as f:
+            return os.path.exists(f"{HOME}/.local/state/pi-view/tv-off") and json.load(f).get("stopWhenTvOff") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def healthy(need):
+    if cameras_stopped():  # nothing is meant to be playing, so only the services can be checked
+        need = 0
     deadline = time.time() + WAIT
     while True:
         web = not has_web(APP) or systemctl("is-active", "pi-view-web.service").stdout.strip() == "active"
@@ -176,7 +206,8 @@ def switch(target):
         else:
             print(f"installed {version_of(target)}. Add your settings and run discover.py, then:\n  systemctl --user restart pi-view")
     elif healthy(max(before, 1)):
-        print(f"{version_of(target)} is running, {playing()} tiles playing")
+        print(f"{version_of(target)} is running, " + ("the cameras are stopped while the TV is off"
+                                                      if cameras_stopped() else f"{playing()} tiles playing"))
     elif old and os.path.exists(f"{old}/systemd/pi-view.service"):
         print(f"{version_of(target)} did not get the tiles playing; putting {version_of(old)} back")
         activate(old)
@@ -201,6 +232,18 @@ def main(argv):
     what = argv[0] if argv else None
     if what == "version":
         print(version_of(APP))
+        return
+    if what == "check":
+        try:
+            newest = latest_tag()
+        except urllib.error.HTTPError as e:
+            sys.exit(f"could not look for updates: GitHub answered with error {e.code}"
+                     + (" (it allows only so many checks an hour; try later)" if e.code in (403, 429) else ""))
+        except OSError:
+            sys.exit("could not look for updates: is the Pi online?")
+        mine = version_of(APP)
+        print(f"{mine} is the newest release" if newest == mine else
+              f"{mine} is installed; {newest} is available (install it with: python3 -I ~/pi-view/update.py)")
         return
     if what == "rollback":
         if not os.path.islink(PREVIOUS):

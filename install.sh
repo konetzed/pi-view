@@ -15,6 +15,7 @@ set -euo pipefail
 REPO=konetzed/pi-view
 PACKAGES="mpv labwc wlr-randr v4l-utils"
 GPU_MEM=256
+REBOOT=/usr/bin/systemctl
 
 say() { printf '%s\n' "$*"; }
 ok() { printf '  ok    %s\n' "$*"; }
@@ -62,7 +63,7 @@ main() {
 
     # ---- things it can
     local missing=() groups=() p g gpu profile
-    local want_login=0 want_gpu=0 want_profile=0 want_app=0 changes=0
+    local want_login=0 want_gpu=0 want_profile=0 want_app=0 want_restart=0 changes=0
 
     for p in $PACKAGES; do
         dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || missing+=("$p")
@@ -100,6 +101,14 @@ main() {
     else
         need "start the compositor from $profile"; want_profile=1; changes=1
         would "append to $profile: exec labwc on the first console"
+    fi
+
+    # pi-view restarts the Pi by itself if the video decoder crashes; only that one command is allowed without a password
+    if sudo -n -l $REBOOT reboot >/dev/null 2>&1; then
+        ok "$me may restart the Pi without a password (for crash recovery)"
+    else
+        need "let $me restart the Pi without a password, for crash recovery (only that command)"; want_restart=1; changes=1
+        would "write $root/etc/sudoers.d/pi-view allowing: $REBOOT reboot"
     fi
 
     if [ -f "$HOME/pi-view/VERSION" ]; then
@@ -153,6 +162,19 @@ if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
 fi
 EOF
         reboot=1
+    fi
+    if [ $want_restart -eq 1 ]; then
+        local rule
+        rule=$(mktemp)
+        printf '# pi-view may restart the Pi if its video decoder crashes\n%s ALL=(root) NOPASSWD: %s reboot, %s reboot --force --force\n' \
+            "$me" "$REBOOT" "$REBOOT" >"$rule"
+        if sudo visudo -cf "$rule" >/dev/null; then
+            sudo tee "$root/etc/sudoers.d/pi-view" <"$rule" >/dev/null
+            sudo chmod 0440 "$root/etc/sudoers.d/pi-view"
+        else
+            warn "could not check the sudo rule, so it was not installed"
+        fi
+        rm -f "$rule"
     fi
     if [ $want_app -eq 1 ]; then
         local tmp

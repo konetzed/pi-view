@@ -47,7 +47,7 @@ button:disabled{opacity:.5;cursor:default}
 <label for="code">Code shown on the TV</label>
 <div class="row"><input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7"><button id="pair" class="go">Pair</button><button id="show">Show code on TV</button></div>
 <p id="pairmsg" class="err"></p>
-<p class="note">Cannot see the TV? Log in to the Pi over SSH and run <code>python3 -I ~/pi-view/web.py code</code></p>
+<p class="note">Cannot see the TV? Log in to the Pi over SSH and run <code>pi-view code</code></p>
 </section>
 </div>
 
@@ -56,6 +56,10 @@ button:disabled{opacity:.5;cursor:default}
 <div class="row between" style="margin-top:0"><span><strong class="ok" id="updatedtitle"></strong><br><span class="note" id="updatedfacts"></span></span><button id="seen" class="go"></button></div>
 <ul id="changes" style="font-size:14px;margin:8px 0 0;padding-left:20px"></ul>
 <p class="note" id="updatedhint"></p>
+</section>
+<section id="crashed" role="alert" hidden style="margin-top:12px">
+<div class="row between" style="margin-top:0"><span><strong style="color:var(--warn)" id="crashedtitle"></strong><br><span class="note" id="crashedfacts"></span></span><button id="crashedok" class="go">OK</button></div>
+<p class="note"><a id="crashedlink" href="#">Download the debug bundle</a></p>
 </section>
 <div id="statusblock" hidden>
 <h2>Status</h2>
@@ -91,9 +95,22 @@ button:disabled{opacity:.5;cursor:default}
 <section>
 <label style="font-size:15px;color:inherit"><input type="checkbox" id="tvon"> Turn the TV off at night</label>
 <div class="row">Off at <input type="time" id="off"> on again at <input type="time" id="on"></div>
+<label style="font-size:15px;color:inherit"><input type="checkbox" id="stopcams"> Stop the cameras while the TV is off</label>
+<p class="note">Saves the Pi's work overnight. The cameras start again when the TV wakes, about ten seconds after.</p>
 <p class="note" id="clock"></p>
 <p class="err" id="clockwarn" hidden></p>
 <div class="row"><button id="savetv">Save times</button><span id="tvmsg"></span></div>
+</section>
+
+<h2>4. Problems and debug</h2>
+<section>
+<label style="font-size:15px;color:inherit"><input type="checkbox" id="autorestart"> Restart the Pi if its video decoder crashes</label>
+<p class="note" id="autonote"></p>
+<h3 style="font-size:14px;font-weight:500;margin:14px 0 4px">Recent problems</h3>
+<div id="problems" style="font-size:14px"></div>
+<div class="row"><button id="bundle">Create debug bundle</button><label style="margin:0"><input type="checkbox" id="nonames"> Leave camera names out</label><span id="bundlemsg"></span></div>
+<p class="note">Stream addresses, keys and network addresses are always removed. Each camera shows as cam1, cam2 and so on, and cameras.txt in the zip says which is which, so someone helping you can tell which camera had the trouble.</p>
+<p class="note">If this page will not load, run <code>pi-view debug</code> on the Pi.</p>
 </section>
 </div>
 </main>
@@ -217,6 +234,60 @@ function showClock(c) {
   $("clockwarn").textContent = differs ? `This device is in another time zone: it is ${at(new Date(c.epoch * 1000))} here.` : "";
 }
 
+// A time on the Pi's clock: "Today 1:02 PM", or the date.
+function piTime(at, c) {
+  const shift = t => new Date((t + c.offset * 60) * 1000);
+  const when = shift(at), now = shift(c.epoch);
+  const day = when.toISOString().slice(0, 10) === now.toISOString().slice(0, 10) ? "Today"
+    : when.toLocaleDateString([], {month: "short", day: "numeric", timeZone: "UTC"});
+  return `${day} ${when.toLocaleTimeString([], {hour: "numeric", minute: "2-digit", timeZone: "UTC"})}`;
+}
+
+const bundleUrl = name => `/api/debug/${name}` + ($("nonames").checked ? "?names=0" : "");
+
+function showProblems(state) {
+  const list = state.problems, auto = state.autoRestart, box = $("problems");
+  $("autorestart").checked = auto.enabled;
+  $("autonote").textContent = auto.allowed
+    ? "It saves a debug bundle first, and never restarts more than once in half an hour."
+    : "This Pi cannot restart itself yet. On the Pi, run: bash ~/pi-view/install.sh";
+  $("autonote").className = auto.allowed ? "note" : "err";
+  box.textContent = "";
+  if (!list.length) {
+    box.appendChild(document.createElement("p")).className = "note";
+    box.lastChild.textContent = "No problems noticed.";
+  }
+  list.forEach(p => {
+    const row = document.createElement("div"), when = document.createElement("span"), what = document.createElement("span");
+    row.className = "row";
+    row.style.cssText = "flex-wrap:nowrap;align-items:baseline;gap:12px";
+    when.textContent = piTime(p.at, state.clock);
+    when.style.cssText = "color:var(--soft);white-space:nowrap;flex:none";
+    what.textContent = `${p.summary}. ${p.note}`;
+    what.style.flex = "1";
+    row.append(when, what);
+    if (p.bundle) {
+      const a = document.createElement("a");
+      a.textContent = "Download";
+      a.href = bundleUrl(p.bundle);
+      a.dataset.name = p.bundle;
+      a.style.flex = "none";
+      row.appendChild(a);
+    }
+    box.appendChild(row);
+  });
+  // The Pi restarting itself is worth a notice until it has been seen.
+  const last = list.find(p => p.action === "restarted");
+  const due = Boolean(last) && Number(localStorage.getItem("seenRestart") || 0) < last.at;
+  $("crashed").hidden = !due;
+  if (!due) return;
+  $("crashedtitle").textContent = "The Pi restarted itself";
+  $("crashedfacts").textContent = `${piTime(last.at, state.clock)}. ${last.summary}. ${last.note}`;
+  $("crashedlink").hidden = !last.bundle;
+  $("crashedlink").href = last.bundle ? bundleUrl(last.bundle) : "#";
+  $("crashedok").onclick = () => { localStorage.setItem("seenRestart", String(last.at)); $("crashed").hidden = true; };
+}
+
 function show(state) {
   $("pairing").hidden = state.paired;
   $("app").hidden = !state.paired;
@@ -229,8 +300,10 @@ function show(state) {
     $("tvon").checked = state.tv.enabled;
     $("off").value = state.tv.off;
     $("on").value = state.tv.on;
+    $("stopcams").checked = state.tv.stopCameras;
   }
   showClock(state.clock);
+  showProblems(state);
   $("key").placeholder = state.hasKey ? "Saved. Leave empty to keep it." : "";
   if ((!loaded || changed) && !wallTouched) {
     fit = new Set(state.fit);
@@ -239,7 +312,7 @@ function show(state) {
   } else if (changed) drawWall();
   $("layoutblock").hidden = !cameras.some(c => c.usable);
   $("statusblock").hidden = !state.configured;
-  $("playing").textContent = !s.running ? "The wall is stopped" : s.playing ? `${s.playing[0]} of ${s.playing[1]} tiles playing` : "The wall is starting";
+  $("playing").textContent = !s.running ? "The wall is stopped" : s.tvOff && state.tv.stopCameras ? "Cameras stopped while the TV is off" : s.playing ? `${s.playing[0]} of ${s.playing[1]} tiles playing` : "The wall is starting";
   $("facts").textContent = [s.temp === null ? "" : `${s.temp} °C`, s.drops ? `${s.drops} drops today` : "no drops today", s.tvOff ? "TV off by schedule" : "TV on"].filter(Boolean).join(" · ");
   const newer = s.latest && after(s.latest, s.version);
   $("version").textContent = `pi-view ${s.version}` + (newer ? ` · ${s.latest} available` : s.checkError ? " · could not check for updates" : "");
@@ -268,7 +341,7 @@ $("save").onclick = () => act($("save"), "savemsg", "Starting the wall.", "Saved
   await call("/api/layout", {layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || ""), fit: [...fit]});
   wallTouched = false;
 });
-$("savetv").onclick = () => act($("savetv"), "tvmsg", "Saving.", "Saved.", () => call("/api/tv", {enabled: $("tvon").checked, off: $("off").value, on: $("on").value}));
+$("savetv").onclick = () => act($("savetv"), "tvmsg", "Saving.", "Saved.", () => call("/api/tv", {enabled: $("tvon").checked, off: $("off").value, on: $("on").value, stopCameras: $("stopcams").checked}));
 $("restart").onclick = () => act($("restart"), "statusmsg", "Restarting.", "Restarted.", () => call("/api/restart", {}));
 $("upgrade").onclick = () => act($("upgrade"), "statusmsg", "Starting.", "Upgrading. The wall restarts in a moment.", () => call("/api/upgrade", {}));
 $("check").onclick = async () => {
@@ -282,6 +355,17 @@ $("check").onclick = async () => {
   } catch (e) { say("statusmsg", e.message, false); }
   finally { $("check").disabled = false; }
 };
+$("autorestart").onchange = async () => {
+  try { await call("/api/auto-restart", {enabled: $("autorestart").checked}); } catch (e) { say("bundlemsg", e.message, false); }
+  refresh();
+};
+$("nonames").onchange = () => document.querySelectorAll("#problems a, #crashedlink").forEach(a => {
+  if (a.dataset.name || a.id === "crashedlink") a.href = a.href.split("?")[0] + ($("nonames").checked ? "?names=0" : "");
+});
+$("bundle").onclick = () => act($("bundle"), "bundlemsg", "Making the bundle. This takes a few seconds.", "Saved. Downloading.", async () => {
+  const made = await call("/api/debug-bundle", {});
+  location.href = bundleUrl(made.name);
+});
 $("rollback").onclick = () => { if (confirm("Go back to the earlier version?")) act($("rollback"), "statusmsg", "Starting.", "Rolling back.", () => call("/api/rollback", {})); };
 
 refresh();

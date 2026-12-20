@@ -60,6 +60,8 @@ class Web(unittest.TestCase):
         self.script("systemctl", record % "calls" + '\ncase "$*" in *is-active*pi-view-update*) cat "$HOME/updating" 2>/dev/null;; *is-active*) echo active;; *is-enabled*) echo enabled;; esac')
         self.script("systemd-run", record % "calls")
         self.script("hostname", 'echo "192.0.2.50 10.0.0.5 fd00::1"')
+        self.script("sudo", '[ ! -e "$HOME/no-sudo" ]')  # may restart the Pi without a password, unless that file is there
+        self.script("dmesg", 'echo "[    1.000000] boot"')
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -103,6 +105,14 @@ class Web(unittest.TestCase):
         conn.close()
         return r.status, data.decode()
 
+    def fetch(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        conn.request("GET", path, headers={"Cookie": self.cookie})
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r.status, data, r.getheader("Content-Disposition")
+
     def tv_code(self):
         for _ in range(60):
             lines = self.read("screen").split("and enter this code\n")
@@ -135,6 +145,74 @@ class Web(unittest.TestCase):
     def shell(self, *args):
         return subprocess.run([sys.executable, "-I", f"{self.app}/web.py", *args], env=self.env, capture_output=True,
                               text=True, timeout=30)
+
+    def test_problems_and_debug_bundles(self):
+        import io
+        import zipfile
+        self.assertEqual(self.fetch("/api/debug/pi-view-debug-x.zip")[0], 401)  # not for a browser that is not paired
+        self.pair()
+        state = lambda: json.loads(self.ask("/api/state")[1])  # noqa: E731
+        self.assertEqual(state()["problems"], [])
+        self.assertEqual(state()["autoRestart"], {"enabled": True, "allowed": True})
+        self.assertEqual(self.ask("/api/auto-restart", {"enabled": False})[0], 200)
+        self.assertEqual(state()["autoRestart"]["enabled"], False)
+
+        code, body = self.ask("/api/debug-bundle", {})
+        self.assertEqual(code, 200, body)
+        name = json.loads(body)["name"]
+        status, data, disposition = self.fetch(f"/api/debug/{name}")
+        self.assertEqual(status, 200)
+        self.assertIn(name, disposition)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertIn("summary.txt", z.namelist())
+
+        # a recorded problem is listed, newest first, with its bundle
+        record = [{"at": int(time.time()) - 60, "kind": "decoder-crash", "summary": "The kernel reported a fault",
+                   "action": "restarted", "note": "The Pi was restarted.", "bundle": name},
+                  {"at": int(time.time()), "kind": "wall-stalled", "summary": "Most cameras stalled", "action": "kept",
+                   "note": "Nothing was restarted.", "bundle": "pi-view-debug-gone.zip"}]
+        with open(f"{self.home}/.local/state/pi-view/problems.json", "w") as f:
+            json.dump(record, f)
+        listed = state()["problems"]
+        self.assertEqual([p["kind"] for p in listed], ["wall-stalled", "decoder-crash"])
+        self.assertEqual([p["bundle"] for p in listed], [None, name])  # a bundle that was pruned is not offered
+
+        self.assertEqual(self.fetch("/api/debug/pi-view-debug-gone.zip")[0], 404)
+        self.assertEqual(self.fetch("/api/debug/..%2Fconfig.json")[0], 404)
+        self.assertEqual(self.fetch("/api/debug/pi-view-debug-x.zip/../../x")[0], 404)
+
+    def test_the_page_says_when_the_pi_may_not_restart_itself(self):
+        open(f"{self.home}/no-sudo", "w").close()
+        self.pair()
+        self.assertEqual(json.loads(self.ask("/api/state")[1])["autoRestart"], {"enabled": True, "allowed": False})
+
+    def test_bundle_download_can_leave_camera_names_out(self):
+        import io
+        import zipfile
+        self.pair()
+        self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})
+        self.ask("/api/layout", {"layout": "4", "tiles": ["Front door", "Driveway", "", ""]})
+        name = json.loads(self.ask("/api/debug-bundle", {})[1])["name"]
+        for query, shown in (("", True), ("?names=0", False)):
+            with zipfile.ZipFile(io.BytesIO(self.fetch(f"/api/debug/{name}{query}")[1])) as z:
+                legend = z.read("cameras.txt").decode()
+            self.assertIn("cam1 | tile 1 |", legend)
+            self.assertEqual("Front door" in legend, shown, legend)
+
+    def test_stopping_the_cameras_with_the_tv_is_a_setting(self):
+        self.pair()
+        state = lambda: json.loads(self.ask("/api/state")[1])["tv"]  # noqa: E731
+        self.assertFalse(state()["stopCameras"])  # off unless asked for
+        self.assertEqual(self.ask("/api/tv", {"enabled": True, "off": "23:15", "on": "06:30", "stopCameras": True})[0], 200)
+        self.assertTrue(state()["stopCameras"])
+        self.assertEqual(self.ask("/api/tv", {"enabled": True, "off": "23:15", "on": "06:30"})[0], 200)
+        self.assertFalse(state()["stopCameras"])
+
+    def test_the_server_makes_the_pi_view_command(self):
+        command = f"{self.home}/.local/bin/pi-view"  # for a Pi whose updater did not know about it
+        self.assertEqual(os.readlink(command), f"{self.home}/pi-view/pi-view")
+        r = subprocess.run([command, "code"], env=self.env, capture_output=True, text=True)
+        self.assertIn("Code: ", r.stdout, r.stderr)
 
     def test_pairing_and_unpairing_from_the_command_line(self):
         out = self.shell("code").stdout
@@ -273,7 +351,7 @@ class Web(unittest.TestCase):
         self.assertEqual(self.ask("/api/tv", {"enabled": True, "off": "23:15", "on": "06:30"})[0], 200)
         with open(f"{self.home}/.config/systemd/user/pi-view-tv-off.timer") as f:
             self.assertIn("OnCalendar=*-*-* 23:15:00", f.read())
-        self.assertEqual(json.loads(self.ask("/api/state")[1])["tv"], {"off": "23:15", "on": "06:30", "enabled": True})
+        self.assertEqual(json.loads(self.ask("/api/state")[1])["tv"], {"off": "23:15", "on": "06:30", "enabled": True, "stopCameras": False})
         self.assertEqual(self.ask("/api/tv", {"enabled": False, "off": "23:15", "on": "06:30"})[0], 200)
         self.assertIn("disable --now pi-view-tv-off.timer", self.read("calls"))
         self.assertEqual(self.ask("/api/upgrade", {})[0], 200)

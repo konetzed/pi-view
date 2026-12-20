@@ -215,6 +215,13 @@ def updater():
     return module
 
 
+def debugger():
+    spec = importlib.util.spec_from_file_location("pi_view_debug", f"{HERE}/debug.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def number(version):
     """(0, 3, 1) for "v0.3.1" or "0.3.1", None for anything else."""
     m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", version or "")
@@ -285,6 +292,7 @@ class Wall:
             m = re.search(r"OnCalendar=\S+ (\d\d:\d\d)", text)
             times[which] = m.group(1) if m else ""
         times["enabled"] = systemctl("is-enabled", "pi-view-tv-off.timer").stdout.strip() == "enabled"
+        times["stopCameras"] = read_json(CONFIG, {}).get("stopWhenTvOff") is True
         return times
 
     def playing(self):
@@ -336,6 +344,14 @@ class Wall:
             "updateLog": log,
         }
 
+    def problems(self):
+        """What pi-view noticed going wrong, newest first, with the name of each saved bundle if it still exists."""
+        d = debugger()
+        have = set(d.bundles())
+        return [{**{k: p.get(k) for k in ("at", "kind", "summary", "note", "action")},
+                 "bundle": p["bundle"] if p.get("bundle") in have else None}
+                for p in reversed(d.problems()[-10:])]
+
     def state(self):
         cfg = read_json(CONFIG, {})
         layout = str(cfg.get("layout") or "")
@@ -353,6 +369,9 @@ class Wall:
             "tv": self.timers(),
             "clock": clock(),
             "status": self.status(),
+            "problems": self.problems(),
+            "autoRestart": {"enabled": cfg.get("autoRestart", True) is not False,
+                            "allowed": self.cached("may-restart", 60, debugger().can_restart)},
         }
 
     # ---- changing
@@ -414,7 +433,7 @@ class Wall:
             os.replace(f"{STATE}/variants.json", f"{STATE}/variants.json.old")
         self.restart()
 
-    def tv(self, enabled, off, on):
+    def tv(self, enabled, off, on, stop=False):
         timers = ("pi-view-tv-off.timer", "pi-view-tv-on.timer")
         if enabled:
             for value in (off, on):
@@ -422,6 +441,9 @@ class Wall:
                     raise Problem("Times look like 22:00.")
             if off == on:
                 raise Problem("The off and on times are the same.")
+        cfg = read_json(CONFIG, {})
+        cfg["stopWhenTvOff"] = bool(stop)  # the wall reads this each second, so no restart is needed
+        write_private(CONFIG, json.dumps(cfg, indent=2))
         os.makedirs(UNITS, exist_ok=True)
         for which, value in (("off", off), ("on", on)):
             with open(f"{HERE}/systemd/pi-view-tv-{which}.timer") as f:
@@ -440,6 +462,17 @@ class Wall:
             systemctl("disable", "--now", *timers)
             if os.path.exists(f"{STATE}/tv-off"):  # do not leave the TV dark with nothing to wake it
                 subprocess.run([sys.executable, "-I", f"{HERE}/tv.py", "on"], capture_output=True, timeout=120)
+
+    def auto_restart(self, enabled):
+        cfg = read_json(CONFIG, {})
+        cfg["autoRestart"] = bool(enabled)
+        write_private(CONFIG, json.dumps(cfg, indent=2))
+
+    def debug_bundle(self):
+        try:
+            return {"name": os.path.basename(debugger().build("asked for on the page"))}
+        except RuntimeError:
+            raise Problem("The bundle was not made, because it would have given something away. Run pi-view debug on the Pi.")
 
     def restart(self):
         self.cache.pop("playing", None)
@@ -495,7 +528,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # nothing a browser sends belongs in a log
 
-    def reply(self, status, body, kind="application/json", cookie=None):
+    def reply(self, status, body, kind="application/json", cookie=None, attach=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", kind)
@@ -507,6 +540,8 @@ class Handler(BaseHTTPRequestHandler):
                          "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'")
         if cookie:
             self.send_header("Set-Cookie", cookie)
+        if attach:
+            self.send_header("Content-Disposition", f'attachment; filename="{attach}"')
         self.end_headers()
         self.wfile.write(data)
 
@@ -522,6 +557,20 @@ class Handler(BaseHTTPRequestHandler):
             if not self.paired():
                 return self.reply(200, {"paired": False})
             return self.reply(200, {"paired": True, **self.wall.state()})
+        m = re.fullmatch(r"/api/debug/(pi-view-debug-[a-z0-9-]+\.zip)(\?names=0)?", self.path)
+        if m:
+            if not self.paired():
+                return self.reply(401, {"error": "Pair this browser first."})
+            d = debugger()
+            if m.group(1) not in d.bundles():
+                return self.reply(404, {"error": "That bundle is gone."})
+            path = f"{d.REPORTS}/{m.group(1)}"
+            if m.group(2):  # the camera names left out of cameras.txt
+                data = d.without_names(path)
+            else:
+                with open(path, "rb") as f:
+                    data = f.read()
+            return self.reply(200, data, "application/zip", attach=m.group(1))
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -552,7 +601,10 @@ class Handler(BaseHTTPRequestHandler):
             actions = {
                 "/api/connect": lambda: self.wall.connect(body.get("console", ""), body.get("key", "")),
                 "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles"), body.get("fit", [])),
-                "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", "")),
+                "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", ""),
+                                                bool(body.get("stopCameras"))),
+                "/api/auto-restart": lambda: self.wall.auto_restart(body.get("enabled")),
+                "/api/debug-bundle": self.wall.debug_bundle,
                 "/api/restart": self.wall.restart,
                 "/api/check-update": self.wall.check_update,
                 "/api/upgrade": lambda: self.wall.upgrade(False),
@@ -563,10 +615,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.wall.lock.acquire(blocking=False):
                 return self.reply(409, {"error": "Still working on the last change."})
             try:
-                actions[self.path]()
+                result = actions[self.path]()
             finally:
                 self.wall.lock.release()
-            self.reply(200, {})
+            self.reply(200, result or {})
         except Problem as e:
             self.reply(400, {"error": str(e)})
         except Exception as e:
@@ -607,6 +659,8 @@ def command(args):
 def main():
     if sys.argv[1:]:
         return command(sys.argv[1:])
+    with contextlib.suppress(Exception):  # the pi-view command, for a version that was put in place by an older updater
+        updater().link_command()
     Handler.pairing = Pairing()
     Handler.wall = Wall()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)

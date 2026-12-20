@@ -12,7 +12,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKES = {
     "uname": 'echo aarch64',
     "id": 'case "$1" in -u) echo 1000;; -un) echo pi;; -nG) cat "$HOME/groups";; esac',
-    "sudo": '[ "$1" = -v ] && exit 0; exec "$@"',
+    "sudo": '''case "$1" in -v) exit 0;; -n) [ -e "$PI_VIEW_ROOT/etc/sudoers.d/pi-view" ]; exit $?;; esac; exec "$@"''',
+    "visudo": 'echo "visudo $*" >>"$HOME/calls"; grep -q "NOPASSWD: /usr/bin/systemctl reboot," "$2"',
     "dpkg-query": 'for p; do :; done; grep -qx "$p" "$HOME/installed" 2>/dev/null && echo "install ok installed" || exit 1',
     "apt-get": 'echo "apt-get $*" >>"$HOME/calls"; [ "$1" = install ] && { shift 2; printf "%s\\n" "$@" >>"$HOME/installed"; }; exit 0',
     "raspi-config": '''echo "raspi-config $*" >>"$HOME/calls"; d="$PI_VIEW_ROOT/etc/systemd/system/getty@tty1.service.d"
@@ -36,7 +37,7 @@ class Install(unittest.TestCase):
         self.root = f"{self.home}/root"
         os.makedirs(f"{self.home}/bin")
         os.makedirs(f"{self.root}/boot/firmware")
-        os.makedirs(f"{self.root}/etc")
+        os.makedirs(f"{self.root}/etc/sudoers.d")
         os.makedirs(f"{self.root}/proc/device-tree")
         self.boot = f"{self.root}/boot/firmware/config.txt"
         self.write(self.boot, "dtparam=audio=on\n[cm4]\notg_mode=1\n")
@@ -67,10 +68,10 @@ class Install(unittest.TestCase):
     def test_dry_run_changes_nothing(self):
         r = self.install("--dry-run")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("  todo  "), 6, r.stdout)
+        self.assertEqual(r.stdout.count("  todo  "), 7, r.stdout)
         self.assertEqual(self.read(f"{self.home}/calls"), "")
         self.assertEqual(self.read(f"{self.home}/.profile"), "# mine\n")
-        self.assertEqual(r.stdout.count("would run:"), 6, r.stdout)
+        self.assertEqual(r.stdout.count("would run:"), 7, r.stdout)
 
     def test_will_not_change_things_without_a_yes(self):
         r = self.install()
@@ -90,6 +91,10 @@ class Install(unittest.TestCase):
         self.assertNotIn("gpu_mem", self.read(self.boot + ".before-pi-view"))
         self.assertEqual(self.read(f"{self.home}/.profile").count("exec labwc"), 1)
         self.assertEqual(self.read(f"{self.home}/pi-view/VERSION"), "9.9.9")
+        rule = self.read(f"{self.root}/etc/sudoers.d/pi-view")  # restarting is the only thing it allows
+        self.assertIn("pi ALL=(root) NOPASSWD: /usr/bin/systemctl reboot, /usr/bin/systemctl reboot --force --force\n", rule)
+        self.assertEqual(len([l for l in rule.splitlines() if l and not l.startswith("#")]), 1)
+        self.assertEqual(oct(os.stat(f"{self.root}/etc/sudoers.d/pi-view").st_mode & 0o777), "0o440")
 
         profile, boot = self.read(f"{self.home}/.profile"), self.read(self.boot)
         r = self.install("--yes")

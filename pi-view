@@ -1,0 +1,160 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Edward Konetzko (konetzed)
+"""pi-view: the one command for looking after the wall from a shell. Run it with no arguments to see what it does."""
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+STATE = f"{HOME}/.local/state/pi-view"
+
+# name: (usage, one line for the list, what it does in full). The list and "pi-view help NAME" are made from this.
+COMMANDS = {
+    "status": ("status", "version, whether the wall is running, tiles playing, the TV, the last problem",
+               "A quick look at everything: the installed version, whether the wall and the web page are running,\n"
+               "how many tiles are playing, whether the TV is off by the schedule, and the latest problem pi-view noticed."),
+    "health": ("health", "how many tiles are playing right now",
+               "Looks at each tile's player twice, three seconds apart, and counts the ones whose picture moved.\n"
+               "Prints, for example, 'playing 6 of 6'."),
+    "stats": ("stats [seconds]", "CPU, temperature, throttling, each tile's picture and dropped frames",
+              "Measures for a number of seconds (default 10), then prints CPU use, temperature, whether the Pi has been\n"
+              "throttled, and for each tile its picture size, codec, decoder and dropped frames."),
+    "drops": ("drops [lines]", "the latest dropped or stalled streams",
+              "Shows the end of the drop log (default 20 lines). A line is added each time a tile's player ends or its\n"
+              "picture stops moving for 20 seconds. The wall restarts that tile by itself."),
+    "problems": ("problems", "crashes and mass stalls pi-view noticed, and what it did",
+                 "Lists what pi-view recorded: a video decoder crash, or most cameras stalling at once, with the time and\n"
+                 "whether the Pi was restarted. Each has a debug bundle saved with it (see 'pi-view help debug')."),
+    "debug": ("debug [--no-names]", "save a debug bundle: logs and tile states, with addresses removed",
+              "Writes a zip to ~/.local/state/pi-view/reports and prints where it is. It holds kernel messages, each tile's\n"
+              "player log, the drop log, temperature, throttling and each tile's live state.\n\n"
+              "Stream addresses, keys, IP and MAC addresses, and host and user names are removed. Each camera shows as\n"
+              "cam1, cam2 and so on (cam3 is the camera on tile 3), and the file cameras.txt says which camera each one is,\n"
+              "so someone you send it to can tell which camera had the trouble.\n\n"
+              "  --no-names   leave the camera names out of cameras.txt as well\n\n"
+              "It works even if the web page will not load. The newest 12 bundles are kept."),
+    "restart-check": ("restart-check", "say whether this Pi may restart itself after a decoder crash",
+                      "If the video decoder crashes and the wall stays down, pi-view restarts the Pi. That needs a rule that\n"
+                      "allows exactly that one command without a password. install.sh adds it: if this says no, run\n"
+                      "install.sh again."),
+    "restart": ("restart", "restart the wall (tiles are closed one at a time)",
+                "Restarts the wall service. Use it after editing config.json by hand. The web page's Save does the same."),
+    "stop": ("stop", "stop the wall", "Stops the wall until you run 'pi-view start' or the Pi restarts."),
+    "start": ("start", "start the wall again", "Starts the wall service."),
+    "tv": ("tv on|off|status", "switch the TV on or off over HDMI-CEC now, or ask what it is doing",
+           "  on       wake the TV and switch it to this Pi's input\n  off      put the TV in standby\n"
+           "  status   print the power state the TV reports\n\n"
+           "The nightly timers do the same at the times set on the web page."),
+    "code": ("code", "a one-time pairing code for the web page, if you cannot see the TV",
+             "Prints a six-digit code that lets one browser in, plus the page's address. It works once, for ten minutes."),
+    "pairings": ("pairings", "list the browsers that are paired",
+                 "Lists each paired browser with an ID, when it paired and from where."),
+    "unpair": ("unpair ID|all", "remove one pairing, or all of them",
+               "Removes the paired browser whose ID starts with what you give (see 'pi-view pairings'), or every one.\n"
+               "A browser that is removed must enter a new code to get back in."),
+    "version": ("version", "the installed version", "Prints the installed version, for example v0.3.3."),
+    "check": ("check", "look for a newer release, without installing it",
+              "Asks GitHub for the newest release and says whether it is newer than the installed one. GitHub allows only\n"
+              "so many checks an hour from one network, and this says so if you hit that."),
+    "upgrade": ("upgrade [vX.Y.Z]", "install the newest release (or that one)",
+                "Downloads a release, installs it next to the old one, restarts the wall and checks that tiles play. If\n"
+                "fewer play than before, the old version is put back. Settings, the API key and your TV times are kept."),
+    "rollback": ("rollback", "go back to the version that was running before",
+                 "Switches back to the previous version, restarts the wall and checks that tiles play."),
+}
+GROUPS = [("Looking", ["status", "health", "stats", "drops", "problems"]),
+          ("Debugging", ["debug", "restart-check"]),
+          ("The wall and the TV", ["restart", "stop", "start", "tv"]),
+          ("Pairing a browser", ["code", "pairings", "unpair"]),
+          ("Versions", ["version", "check", "upgrade", "rollback"])]
+
+
+def overview():
+    lines = ["pi-view: look after the camera wall", "", "  pi-view help COMMAND     explain one command (so does pi-view COMMAND --help)"]
+    for title, names in GROUPS:
+        lines += ["", f"{title}:"]
+        lines += [f"  pi-view {COMMANDS[n][0]:<20}{COMMANDS[n][1]}" for n in names]
+    lines += ["", "The web page does all of this too, except pairing from a shell and debugging when the page will not load."]
+    return "\n".join(lines) + "\n"
+
+
+def explain(name):
+    usage, short, long = COMMANDS[name]
+    return f"pi-view {usage}\n\n{short[0].upper()}{short[1:]}.\n\n{long}\n"
+
+
+def run(script, *args):
+    os.execv(sys.executable, [sys.executable, "-I", f"{HERE}/{script}", *args])
+
+
+def systemctl(*args):
+    os.execvp("systemctl", ["systemctl", "--user", *args])
+
+
+def say(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return (r.stdout.strip() or r.stderr.strip()).splitlines()[:1] or ["?"]
+
+
+def status():
+    version = say([sys.executable, "-I", f"{HERE}/update.py", "version"])[0]
+    wall = say(["systemctl", "--user", "is-active", "pi-view.service"])[0]
+    web = say(["systemctl", "--user", "is-active", "pi-view-web.service"])[0]
+    print(f"pi-view {version}: the wall is {wall}, the web page is {web}")
+    if wall == "active":
+        print(" ".join(say([sys.executable, "-I", f"{HERE}/tiles.py", "health"])))
+    print("The TV is " + ("off by the schedule" if os.path.exists(f"{STATE}/tv-off") else "on"))
+    lines = subprocess.run([sys.executable, "-I", f"{HERE}/debug.py", "problems"], capture_output=True, text=True).stdout.strip().splitlines()
+    print("Last problem: " + (lines[-1] if lines and not lines[0].startswith("Nothing") else "none"))
+
+
+def drops(n):
+    try:
+        with open(f"{STATE}/drops.log") as f:
+            print("".join(f.readlines()[-n:]), end="")
+    except FileNotFoundError:
+        print("No drops have been logged.")
+
+
+def main(args):
+    cmd, rest = (args[0] if args else "help"), args[1:]
+    simple = {
+        "health": ("tiles.py", ["health"]), "stats": ("tiles.py", ["stats"]),
+        "code": ("web.py", ["code"]), "pairings": ("web.py", ["pairings"]), "unpair": ("web.py", ["unpair"]),
+        "debug": ("debug.py", ["bundle"]), "problems": ("debug.py", ["problems"]),
+        "restart-check": ("debug.py", ["restart-check"]),
+        "check": ("update.py", ["check"]), "rollback": ("update.py", ["rollback"]),
+        "version": ("update.py", ["version"]), "tv": ("tv.py", []),
+    }
+    if cmd == "help" and rest:
+        if rest[0] not in COMMANDS:
+            sys.exit(f"pi-view: no command called {rest[0]!r}\n\n{overview()}")
+        print(explain(rest[0]), end="")
+    elif cmd in COMMANDS and rest[:1] in (["--help"], ["-h"], ["help"]):
+        print(explain(cmd), end="")
+    elif cmd in ("help", "-h", "--help"):
+        print(overview(), end="")
+    elif cmd in ("-V", "--version"):
+        run("update.py", "version")
+    elif cmd in simple:
+        script, fixed = simple[cmd]
+        if cmd == "unpair" and len(rest) != 1:
+            sys.exit("pi-view unpair ID|all  (see pi-view pairings)")
+        if cmd == "tv" and rest not in (["on"], ["off"], ["status"]):
+            sys.exit("pi-view tv on|off|status")
+        run(script, *fixed, *rest)
+    elif cmd == "upgrade":
+        run("update.py", *rest)
+    elif cmd in ("restart", "stop", "start"):
+        systemctl(cmd, "pi-view.service")
+    elif cmd == "status":
+        status()
+    elif cmd == "drops":
+        drops(int(rest[0]) if rest and rest[0].isdigit() else 20)
+    else:
+        sys.exit(f"pi-view: unknown command {cmd!r}\n\n{overview()}")
+
+
+main(sys.argv[1:])

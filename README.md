@@ -37,6 +37,7 @@ It checks the Pi, lists what it would change, and asks before doing it. It uses 
 | `gpu_mem=256` in `/boot/firmware/config.txt` (the old file is kept) | without it, extra tiles stay black |
 | `video` and `render` groups | access to the video hardware |
 | a few lines in `~/.profile` | start the compositor on the first console |
+| a `sudo` rule for `systemctl reboot` only | so the Pi can restart itself after a video decoder crash |
 | the newest release in `~/pi-view` | the wall service, the web page and the TV timers |
 
 Reboot when it asks. Running it again is safe, and `bash /tmp/install.sh --dry-run` only shows what it would do.
@@ -61,9 +62,9 @@ Over SSH you can pair without seeing the TV, and manage the paired browsers:
 
 | To | Run |
 |---|---|
-| get a one-time pairing code | `python3 -I ~/pi-view/web.py code` |
-| list the paired browsers | `python3 -I ~/pi-view/web.py pairings` |
-| remove one, or all | `python3 -I ~/pi-view/web.py unpair ID` or `unpair all` |
+| get a one-time pairing code | `pi-view code` |
+| list the paired browsers | `pi-view pairings` |
+| remove one, or all | `pi-view unpair ID` or `pi-view unpair all` |
 
 The page is for your home network. It speaks plain HTTP, so the API key is not encrypted on its way to
 the Pi; do not expose port 8080 to the internet. If your computer is on a different subnet from the Pi,
@@ -76,35 +77,87 @@ edit `config.json` by hand. Then run `systemctl --user restart pi-view`.
 
 | To | Run |
 |---|---|
-| restart the wall after changing settings | `systemctl --user restart pi-view` |
-| stop it | `systemctl --user stop pi-view` |
-| count playing tiles | `python3 -I ~/pi-view/tiles.py health` |
-| see each tile | `python3 -I ~/pi-view/tiles.py stats` |
-| see dropped streams | `cat ~/.local/state/pi-view/drops.log` |
+| restart the wall after changing settings | `pi-view restart` |
+| stop it, or start it again | `pi-view stop`, `pi-view start` |
+| see how it is doing | `pi-view status` |
+| count playing tiles | `pi-view health` |
+| see each tile | `pi-view stats` |
+| see dropped streams | `pi-view drops` |
 
 Each tile uses the encrypted stream and zero-copy decoding. To give a tile the Medium stream, put
 `{"6": "rtsps+zc+med"}` in `~/.local/state/pi-view/variants.json` and restart.
 
-## Upgrading
+## The `pi-view` command
+
+Everything above and below can be done from a shell with one command. `pi-view` on its own lists what it can do:
 
 ```bash
-python3 -I ~/pi-view/update.py
+pi-view
+```
+
+The first upgrade to 0.3.3 puts it in `~/.local/bin`. Raspberry Pi OS adds that folder to your path when you log
+in, so open a new SSH session if the shell says `command not found`. Without it, every command also runs as
+`python3 -I ~/pi-view/<script>.py`, for example `python3 -I ~/pi-view/debug.py bundle`.
+
+## Upgrading
+
+Look for a new release without installing it:
+
+```bash
+pi-view check
+```
+
+Install the newest one:
+
+```bash
+pi-view upgrade
 ```
 
 This installs the newest release and restarts the wall. If fewer tiles play than before, it puts the old
 version back. To go back yourself:
 
 ```bash
-python3 -I ~/pi-view/update.py rollback
+pi-view rollback
 ```
 
 Settings, the API key and your timer times are kept. Upgrades never change `config.txt`, `~/.profile` or
 installed packages; release notes will say if one needs it.
 
+## When the video decoder crashes
+
+On a Pi 4 the video decoder driver has crashed in the kernel while the players were closing, which leaves the wall
+black. pi-view reads the kernel log and, when it sees a decoder fault, waits 30 seconds and looks at the wall twice.
+If fewer than half the tiles are playing both times, it saves a debug bundle and then restarts the Pi (the Pi's
+log is lost at a restart, so the bundle comes first). It does not restart while the TV is off, if you turn it off
+on the page, within half an hour of a restart, or more than three times a day. If most cameras stall at once and
+the kernel shows nothing wrong, it saves a bundle and leaves the Pi alone, since that points at the network or the
+cameras. The page lists what happened under **Problems and debug**, and `pi-view problems` prints the same.
+
+## Debug bundles
+
+When something misbehaves, make a bundle on the page (**Create debug bundle**) or in a shell:
+
+```bash
+pi-view debug
+```
+
+It is a zip of kernel messages, each tile's player log, the drop log, temperature, throttling and each tile's
+current state. Stream addresses and keys, API keys, IP and MAC addresses and the Pi's host and user names are
+replaced by labels before anything is written, and the bundle is checked again afterwards: if it would still
+give one away, it is not made. Each camera appears as `cam1`, `cam2` and so on (the number of its tile), and
+`cameras.txt` says which camera that is, with its picture size and Fill or Fit, so someone helping you can tell which
+camera had the trouble. Use `pi-view debug --no-names` (or tick "Leave camera names out") to leave the names out of
+`cameras.txt` as well. Bundles are kept in `~/.local/state/pi-view/reports/`; the newest 12 stay.
+
 ## TV on and off
 
 The TV goes off at 22:00 and on at 08:00 unless you change it on the web page. A reboot while the TV is
 meant to be off may wake it.
+
+By default the cameras keep playing while the TV is off, so the Pi keeps decoding streams nobody sees. Tick
+**Stop the cameras while the TV is off** on the page to close them at night and start them again when the TV
+wakes (about ten seconds after). While they are stopped the page says so, and an upgrade is not judged by tiles
+playing.
 
 ## Making a release
 

@@ -15,6 +15,7 @@ Settings come from ~/.config/pi-view/config.json, stream URLs from streams.json 
 """
 import contextlib
 import fcntl
+import importlib.util
 import json
 import os
 import signal
@@ -81,6 +82,14 @@ if not ORDER:  # not set up yet: the service has nothing to do, which is not a f
     sys.exit(0 if sys.argv[1:2] == ["run"] else "no cameras chosen yet: open the web page")
 DEFAULT_VARIANT = "rtsps+zc"  # encrypted stream, zero-copy decode
 os.makedirs(DIR, mode=0o700, exist_ok=True)
+
+
+def debug():
+    """debug.py, which sits beside this file (scripts run isolated, so it cannot simply be imported)."""
+    spec = importlib.util.spec_from_file_location("pi_view_debug", os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def alive(pid):
@@ -253,6 +262,86 @@ DROPS = f"{DIR}/drops.log"
 TV_OFF = f"{DIR}/tv-off"  # exists while tv.py has put the TV in standby
 
 
+class Notes:
+    """Watches for the Pi's video decoder failing, which takes the whole wall down, and for most tiles stalling at once.
+
+    Either way a debug bundle is saved. If the decoder failed and the wall really is down, the Pi is restarted."""
+    PACE = float(os.environ.get("PI_VIEW_PACE", "1"))  # the tests run it faster
+    LOOK_EVERY, WAIT = 10 * PACE, 30 * PACE   # seconds between looks at the kernel's log; how long after a fault before judging the wall
+
+    def __init__(self):
+        self.debug = None
+        self.next_look, self.fault, self.busy = 0, None, False
+        self.stalls = {}   # tile -> when it last stalled
+
+    def lib(self):
+        self.debug = self.debug or debug()
+        return self.debug
+
+    def stalled(self, now, tile):
+        self.stalls = {i: t for i, t in self.stalls.items() if now - t < 60}
+        self.stalls[tile] = now
+
+    def look(self, now, total):
+        if self.busy:
+            return
+        try:
+            if now >= self.next_look:
+                self.next_look = now + self.LOOK_EVERY
+                if self.fault is None:
+                    found = self.lib().new_fault()
+                    if found:
+                        self.fault = (now, *found)
+            if self.fault and now - self.fault[0] >= self.WAIT:
+                fault, self.fault = self.fault, None
+                self.work(self.react, fault)
+            elif self.fault is None and len(self.stalls) >= max(2, (total + 1) // 2) \
+                    and self.lib().stalled_wall(total, self.lib().problems(), now):
+                self.stalls = {}
+                self.work(self.save_stalls)
+        except Exception as e:  # watching for trouble must never stop the wall
+            print(f"watching for decoder trouble: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+
+    def work(self, job, *args):
+        self.busy = True
+
+        def go():
+            try:
+                job(*args)
+            except Exception as e:
+                print(f"debug bundle: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            finally:
+                self.busy = False
+
+        threading.Thread(target=go, daemon=True).start()
+
+    def react(self, fault):
+        _, kind, what = fault
+        d, pace = self.lib(), self.PACE
+        d.react(kind, what, wall=lambda: (count_playing(), len(ORDER)), tv_off=lambda: os.path.exists(TV_OFF),
+                restart=lambda: d.restart_pi(lambda seconds: time.sleep(seconds * pace)),
+                wait=lambda seconds: time.sleep(seconds * pace))
+
+    def save_stalls(self):
+        d = self.lib()
+        found = d.new_fault()  # the kernel's message may have come in the last few seconds
+        if found:
+            return self.react((time.time(), *found))
+        bundle = d.build("wall-stalled")
+        d.record("wall-stalled", "Most of the cameras stalled at once", "kept",
+                 "The kernel showed no decoder trouble, so this looks like the network or the cameras, and nothing was restarted.",
+                 bundle)
+
+
+def stop_when_off():
+    """True if the settings say the cameras should be stopped while the TV is off (read each time: the page changes it)."""
+    try:
+        with open(f"{CONF}/config.json") as f:
+            return json.load(f).get("stopWhenTvOff") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def watch(quality, hwdec):
     """Supervisor: restart any tile whose player has ended, log each drop, back off if one keeps failing."""
     by_name, env = setup()
@@ -275,7 +364,33 @@ def watch(quality, hwdec):
     term_at = {}                  # tile -> when we sent SIGTERM to a stalled player (SIGKILL follows if it lingers)
     SETTLE = 2                    # seconds a player must have been gone before it counts as a drop
     gone = {}                     # tile -> when its player was first seen gone
+    notes = Notes()               # decoder crashes and mass stalls: saves a bundle, and may restart the Pi
+    asleep = False                # the TV is off and the settings say to stop the cameras meanwhile
     while True:
+        want_sleep = os.path.exists(TV_OFF) and stop_when_off()
+        if want_sleep and not asleep:
+            pending.clear()
+            gone.clear()
+            term_at.clear()
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                end_players([int(x) for x in open(PIDS).read().split()])
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(PIDS)  # nothing of ours is running, so no stale process number is left to be reused
+            asleep = True
+            print("TV is off: cameras stopped until it wakes", flush=True)
+        if asleep:
+            if want_sleep:
+                time.sleep(1)
+                continue
+            start(quality, hwdec)  # the TV is back, or the setting was turned off
+            for i in range(len(ORDER)):
+                last_start[i] = moved_at[i] = time.time()
+            last_pos.clear()
+            fails.clear()
+            asleep = False
+            print("TV is on: cameras started", flush=True)
+            continue
+        notes.look(time.time(), len(ORDER))
         try:
             pids = [int(x) for x in open(PIDS).read().split()]
         except Exception:
@@ -307,6 +422,7 @@ def watch(quality, hwdec):
                             f.write(f"{time.strftime('%F %T')} tile {i + 1} {ORDER[i]} STALLED (no video progress for {idle:.0f}s); stopping player\n")
                         os.kill(pid, signal.SIGTERM)
                         term_at[i] = now
+                        notes.stalled(now, i)
                 continue
             # A stop or a shutdown ends the players too, sometimes before this process is told. Wait, then check.
             seen = gone.setdefault(i, now)
@@ -449,16 +565,20 @@ def run():
     watch("low", "v4l2m2m-copy")
 
 
-def health():
-    """Print how many tiles have a live player whose stream is advancing."""
+def count_playing():
+    """How many tiles have a live player whose stream is advancing."""
     try:
         pids = [int(x) for x in open(PIDS).read().split()]
     except FileNotFoundError:
         pids = []
     before = {i: ipc_get(i, "time-pos") for i, pid in enumerate(pids, 1) if alive(pid)}
     time.sleep(3)
-    playing = sum(1 for i, pos in before.items() if pos is not None and ipc_get(i, "time-pos") not in (None, pos))
-    print(f"playing {playing} of {len(ORDER)}")
+    return sum(1 for i, pos in before.items() if pos is not None and ipc_get(i, "time-pos") not in (None, pos))
+
+
+def health():
+    """Print how many tiles have a live player whose stream is advancing."""
+    print(f"playing {count_playing()} of {len(ORDER)}")
 
 
 def ipc_get(i, prop):
@@ -504,7 +624,10 @@ def vc(*a):
 
 
 def stats(seconds):
-    pids = [int(x) for x in open(PIDS).read().split()]
+    try:
+        pids = [int(x) for x in open(PIDS).read().split()]
+    except FileNotFoundError:
+        return print("No players are running (the cameras are stopped while the TV is off, or the wall is stopped).")
     live = [p for p in pids if alive(p)]
     t0, i0 = cpu_sample()
     p0 = proc_ticks(live)

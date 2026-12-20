@@ -39,7 +39,8 @@ server.listen()
 while True:
     client, _ = server.accept()
     client.recv(4096)
-    client.sendall((json.dumps({"data": time.monotonic(), "error": "success", "request_id": 7}) + "\\n").encode())
+    stuck = os.path.exists(os.environ["HOME"] + "/frozen")  # a player whose decoder has hung shows the same time for ever
+    client.sendall((json.dumps({"data": 1.0 if stuck else time.monotonic(), "error": "success", "request_id": 7}) + "\\n").encode())
     client.close()
 """
 
@@ -115,6 +116,12 @@ class PiView(unittest.TestCase):
         self.addCleanup(self.labwc.kill)
         self.script("mpv", FAKE_MPV)
         self.script("systemctl", FAKE_SYSTEMCTL)
+        with open(f"{self.home}/kernel", "w") as f:
+            f.write("[    1.000000] boot\n")
+        self.script("dmesg", f'import sys; sys.stdout.write(open("{self.home}/kernel").read())')
+        self.script("sudo", f'''import sys
+with open("{self.home}/sudo.calls", "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")''')
         self.script("pgrep", f"""
             try:
                 if open("/proc/{self.labwc.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z":
@@ -122,7 +129,7 @@ class PiView(unittest.TestCase):
             except OSError:
                 pass
             """)
-        self.env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", REPO=REPO,
+        self.env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", REPO=REPO, PI_VIEW_PACE="0.1",
                         PATH=f"{self.home}/bin:{os.environ['PATH']}")
         names = [f"cam {i}" for i in range(4)]
         with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
@@ -143,16 +150,18 @@ class PiView(unittest.TestCase):
     def release(self, tag, broken=False, web=True):
         out = io.BytesIO()
         with tarfile.open(fileobj=out, mode="w:gz") as archive:
-            def add(name, data):
+            def add(name, data, mode=0o644):
                 info = tarfile.TarInfo(f"pi-view-{tag[1:]}/{name}")
-                info.size = len(data)
+                info.size, info.mode = len(data), mode
                 archive.addfile(info, io.BytesIO(data))
             add("VERSION", f"{tag[1:]}\n".encode())
+            with open(f"{REPO}/pi-view", "rb") as f:
+                add("pi-view", f.read(), 0o644)  # a release file need not arrive executable; the updater makes it so
             if web:
                 for name in ("web.py", "web/index.html"):
                     with open(f"{REPO}/{name}", "rb") as f:
                         add(name, f.read())
-            for name in ("tiles.py", "discover.py", "tv.py", "update.py"):
+            for name in ("tiles.py", "debug.py", "discover.py", "tv.py", "update.py"):
                 with open(f"{REPO}/{name}", "rb") as f:
                     add(name, b"raise SystemExit(1)\n" if broken and name == "tiles.py" else f.read())
             for name in os.listdir(f"{REPO}/systemd"):
@@ -246,6 +255,123 @@ class PiView(unittest.TestCase):
         service.send_signal(signal.SIGTERM)
         service.wait(10)
 
+    def test_the_pi_view_command_lists_what_it_can_do(self):
+        shutil.copytree(REPO, f"{self.home}/pi-view", ignore=shutil.ignore_patterns(".git", "tests"))
+        run = lambda *a: subprocess.run([f"{self.home}/pi-view/pi-view", *a], env=self.env, capture_output=True, text=True)  # noqa: E731
+        listed = run().stdout
+        for word in ("status", "debug", "problems", "upgrade", "rollback", "check", "code", "unpair", "restart", "tv on|off"):
+            self.assertIn(f"pi-view {word}", listed)
+        self.assertEqual(run("help").stdout, listed)
+        bad = run("nonsense")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("unknown command", bad.stderr)
+        self.assertNotEqual(run("unpair").returncode, 0)  # needs an ID or "all"
+        self.assertNotEqual(run("tv", "sideways").returncode, 0)
+        self.assertEqual(run("drops").stdout.strip(), "No drops have been logged.")
+
+        commands = [line.split()[1] for line in listed.splitlines() if line.startswith("  pi-view ") and "COMMAND" not in line]
+        self.assertGreaterEqual(len(commands), 18)
+        for name in commands:  # every command explains itself, both ways, and does nothing else when asked
+            self.assertEqual(run("help", name).stdout, run(name, "--help").stdout, name)
+            self.assertTrue(run("help", name).stdout.startswith(f"pi-view {name}"), name)
+        self.assertNotEqual(run("help", "nonsense").returncode, 0)
+        self.assertFalse(os.path.exists(f"{self.home}/.local/state/pi-view/reports"), "--help made a bundle")
+
+    def run_wall_with_tv(self, stop):
+        path = f"{self.home}/.config/pi-view/config.json"
+        with open(path) as f:
+            cfg = json.load(f)
+        with open(path, "w") as f:
+            json.dump({**cfg, "stopWhenTvOff": stop}, f)
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env,
+                                   stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        state = f"{self.home}/.local/state/pi-view"
+        with open(f"{state}/tiles.pids") as f:
+            before = [int(x) for x in f.read().split()]
+        return service, state, before
+
+    def test_cameras_stop_while_the_tv_is_off_and_start_when_it_wakes(self):
+        service, state, before = self.run_wall_with_tv(True)
+        flag = f"{state}/tv-off"
+        open(flag, "w").close()  # what tv.py off does
+        time.sleep(6)
+        self.assertFalse([p for p in before if alive(p)], "players are still running with the TV off")
+        self.assertFalse(os.path.exists(f"{state}/tiles.pids"))
+        self.assertIn("playing 0 of 4", self.tiles("health").stdout)
+        self.assertIn("stopped", self.tiles("stats", "1").stdout)
+        os.remove(flag)  # what tv.py on does
+        time.sleep(8)
+        self.assertIn("playing 4 of 4", self.tiles("health").stdout)
+        self.assertFalse(os.path.exists(f"{state}/drops.log"), "stopping them on purpose is not a drop")
+        service.send_signal(signal.SIGTERM)
+        self.assertEqual(service.wait(20), 0)
+
+    def test_cameras_keep_playing_with_the_tv_off_unless_told_to_stop(self):
+        service, state, before = self.run_wall_with_tv(False)
+        open(f"{state}/tv-off", "w").close()
+        time.sleep(4)
+        self.assertEqual([p for p in before if alive(p)], before)
+        service.send_signal(signal.SIGTERM)
+        service.wait(20)
+
+    def test_an_upgrade_while_the_tv_is_off_is_not_judged_by_tiles_playing(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import update; print(update.cameras_stopped())")
+        ask = lambda: subprocess.run([sys.executable, "-c", code, REPO], env=self.env, capture_output=True, text=True).stdout.strip()  # noqa: E731
+        os.makedirs(f"{self.home}/.local/state/pi-view", exist_ok=True)
+        self.assertEqual(ask(), "False")
+        open(f"{self.home}/.local/state/pi-view/tv-off", "w").close()
+        self.assertEqual(ask(), "False")  # off by the schedule, but the setting is not on
+        with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
+            json.dump({"grid": [2, 2], "cameras": ["cam 0"], "stopWhenTvOff": True}, f)
+        self.assertEqual(ask(), "True")
+
+    def decoder_fault(self, wall_works):
+        """Start the wall, then have the kernel report a decoder crash. Returns (problems recorded, sudo calls)."""
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env,
+                                   stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        with open(f"{self.home}/kernel", "a") as f:
+            f.write("[   99.000000] Unable to handle kernel NULL pointer dereference\n"
+                    "[   99.000100] pc : buffer_from_host+0x40 [bcm2835_mmal_vchiq]\n")
+        if not wall_works:
+            open(f"{self.home}/frozen", "w").close()  # the players stay alive but show nothing new
+        time.sleep(25)
+        service.send_signal(signal.SIGTERM)
+        service.wait(20)
+        try:
+            with open(f"{self.home}/.local/state/pi-view/problems.json") as f:
+                found = json.load(f)
+        except FileNotFoundError:
+            found = []
+        try:
+            with open(f"{self.home}/sudo.calls") as f:
+                calls = f.read().splitlines()
+        except FileNotFoundError:
+            calls = []
+        return found, calls
+
+    def test_decoder_crash_with_a_dead_wall_saves_a_bundle_and_restarts_the_pi(self):
+        found, calls = self.decoder_fault(wall_works=False)
+        self.assertEqual([p["action"] for p in found], ["restarted"], found)
+        self.assertEqual(found[0]["kind"], "decoder-crash")
+        self.assertTrue(os.path.exists(f"{self.home}/.local/state/pi-view/reports/{found[0]['bundle']}"))
+        self.assertEqual([c for c in calls if c.endswith("reboot") and not c.startswith("-n -l")],
+                         ["-n /usr/bin/systemctl reboot"], calls)
+        self.assertIn("-n /usr/bin/systemctl reboot --force --force", calls)  # the ordinary restart never happened here
+
+    def test_decoder_crash_that_the_wall_survives_only_saves_a_bundle(self):
+        found, calls = self.decoder_fault(wall_works=True)
+        self.assertEqual([p["action"] for p in found], ["kept"], found)
+        self.assertTrue(os.path.exists(f"{self.home}/.local/state/pi-view/reports/{found[0]['bundle']}"))
+        self.assertFalse([c for c in calls if "-l" not in c.split()], calls)  # nothing was restarted
+
+    def test_the_same_kernel_message_does_not_restart_the_pi_twice(self):
+        found, _ = self.decoder_fault(wall_works=True)
+        self.assertEqual(len(found), 1)  # one crash message, one record, though it stays in the log
+
     def test_named_layout_with_an_empty_tile(self):
         path = f"{self.home}/.config/pi-view/config.json"
         with open(path, "w") as f:
@@ -327,6 +453,10 @@ class PiView(unittest.TestCase):
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("v0.1.0 is running, 4 tiles playing", r.stdout)
+        command = f"{self.home}/.local/bin/pi-view"  # the pi-view command, which follows every upgrade
+        self.assertEqual(os.readlink(command), f"{self.home}/pi-view/pi-view")
+        said = subprocess.run([command, "version"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(said.stdout.strip(), "v0.1.0", said.stderr)
         timer = f"{self.home}/.config/systemd/user/pi-view-tv-off.timer"
         with open(timer, "a") as f:
             f.write("# my own time\n")
@@ -345,6 +475,11 @@ class PiView(unittest.TestCase):
         self.assertIn("putting v0.1.0 back", r.stdout)
         self.assertEqual(self.update("version").stdout.strip(), "v0.1.0")
         self.assertIn("playing 4 of 4", self.tiles("health").stdout)
+
+        r = self.update("check", latest="v0.1.1")  # looks, and installs nothing
+        self.assertIn("v0.1.0 is installed; v0.1.1 is available", r.stdout)
+        self.assertEqual(self.update("version").stdout.strip(), "v0.1.0")
+        self.assertIn("v0.1.0 is the newest release", self.update("check", latest="v0.1.0").stdout)
 
 
 if __name__ == "__main__":
