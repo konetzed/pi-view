@@ -1,5 +1,8 @@
 [Unit]
 Description=pi-view: camera wall
+# Skipped, not failed, until there are settings to run with.
+ConditionPathExists=%h/.config/pi-view/config.json
+ConditionPathExists=%h/.config/pi-view/streams.json
 
 [Service]
 ExecStart=/usr/bin/python3 -I %h/pi-view/tiles.py run

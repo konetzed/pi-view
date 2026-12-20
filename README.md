@@ -22,54 +22,24 @@ A fan or heatsink is advisable. Pi 5, H.265 cameras and a second display are unt
 
 ## Setup
 
-On a fresh Raspberry Pi OS Lite install with SSH turned on:
+Write Raspberry Pi OS Lite (64-bit) to a card, turn on SSH, log in as your normal user and run:
 
 ```bash
-sudo apt update
+curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/konetzed/pi-view/main/install.sh && bash /tmp/install.sh
 ```
 
-```bash
-sudo apt install -y mpv labwc wlr-randr v4l-utils
-```
+It checks the Pi, lists what it would change, and asks before doing it. It uses `sudo` only for those changes:
 
-Log in automatically on the console:
+| It sets up | Why |
+|---|---|
+| `mpv`, `labwc`, `wlr-randr`, `v4l-utils` | the players, the compositor and TV control |
+| console login at boot | so the wall can start without a keyboard |
+| `gpu_mem=256` in `/boot/firmware/config.txt` (the old file is kept) | without it, extra tiles stay black |
+| `video` and `render` groups | access to the video hardware |
+| a few lines in `~/.profile` | start the compositor on the first console |
+| the newest release in `~/pi-view` | the wall service and the TV timers |
 
-```bash
-sudo raspi-config nonint do_boot_behaviour B2
-```
-
-### GPU memory (required)
-
-The video decoder takes its buffers from the GPU's share of memory, and the default share is too small
-for a wall: extra tiles stay black. Set it to 256 MB (this does nothing if `gpu_mem` is already set):
-
-```bash
-grep -q '^gpu_mem=' /boot/firmware/config.txt || printf '\n[all]\ngpu_mem=256\n' | sudo tee -a /boot/firmware/config.txt
-```
-
-It takes effect after a reboot. To check it, this should print `reloc_total=236M`:
-
-```bash
-vcgencmd get_mem reloc_total
-```
-
-### Start the desktop on the console
-
-Add this to `~/.profile` to start the compositor on the first console:
-
-```sh
-if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-    exec labwc
-fi
-```
-
-Then reboot, and install the newest release:
-
-```bash
-curl -fsSLo /tmp/update.py https://raw.githubusercontent.com/konetzed/pi-view/main/update.py && python3 -I /tmp/update.py
-```
-
-This puts the code in `~/pi-view`, and sets up the service that starts the wall at boot and the TV timers.
+Reboot when it asks. Running it again is safe, and `bash /tmp/install.sh --dry-run` only shows what it would do.
 
 ### Settings
 
