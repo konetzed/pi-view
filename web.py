@@ -8,6 +8,8 @@ home network: it speaks plain HTTP. It never sends the API key or a stream addre
 
   web.py                 serve the page (what the pi-view-web service does)
   web.py code            print a one-time pairing code, for when you cannot see the TV
+  web.py layouts         list the saved layouts
+  web.py layout NAME     switch the wall to a saved layout
   web.py pairings        list the paired browsers
   web.py unpair ID|all   remove one of them, or all
 """
@@ -41,9 +43,16 @@ SHELL_CODE = f"{STATE}/pair-code"  # the one-time code from "web.py code"
 PORT = int(os.environ.get("PI_VIEW_PORT", "8080"))
 
 LAYOUT_TILES = {"1": 1, "4": 4, "6": 6, "9": 9, "16": 16}  # the shapes are in tiles.py and web/index.html
+NAME_MAX = 40  # longest name for a saved layout
+MAX_SAVED = 30  # most saved layouts
 CODE_LIFE = 600  # seconds a pairing code works
 SHOW_FOR = 120  # seconds the code stays on a set-up TV after someone asks for it
 TRIES = 5  # wrong codes before a new one is made
+
+
+def padded(tiles, n):
+    """A tile list made exactly n long, with "" for an empty tile."""
+    return (list(tiles) + [""] * n)[:n]
 
 
 class Problem(Exception):
@@ -365,6 +374,7 @@ class Wall:
             "layout": layout,
             "tiles": cfg.get("cameras") or [],
             "fit": cfg.get("fit") or [],
+            "saved": self.listing(cfg),
             "cameras": self.cameras(),
             "tv": self.timers(),
             "clock": clock(),
@@ -410,7 +420,8 @@ class Wall:
         cfg["console"] = console
         write_private(CONFIG, json.dumps(cfg, indent=2))
 
-    def layout(self, layout, tiles, fit=()):
+    def checked(self, layout, tiles, fit):
+        """A layout from the page or the config, with problems turned into messages: (layout, tiles, fit)."""
         layout = str(layout)
         if layout not in LAYOUT_TILES:
             raise Problem("Pick one of the layouts.")
@@ -423,15 +434,88 @@ class Wall:
             raise Problem(f"No stream for {unknown[0]}. Find the cameras again.")
         if not any(tiles):
             raise Problem("Choose at least one camera.")
-        cfg = read_json(CONFIG, {})
         if not isinstance(fit, (list, tuple)):
             raise Problem("That does not fit the layout.")
-        cfg.update(layout=layout, cameras=tiles, fit=sorted({str(n) for n in fit} & usable))
+        return layout, padded(tiles, LAYOUT_TILES[layout]), sorted({str(n) for n in fit} & usable)
+
+    def apply(self, layout, tiles, fit):
+        cfg = read_json(CONFIG, {})
+        cfg.update(layout=layout, cameras=tiles, fit=fit)
         cfg.pop("grid", None)
         write_private(CONFIG, json.dumps(cfg, indent=2))
         with contextlib.suppress(OSError):  # per-tile overrides belong to the old arrangement
             os.replace(f"{STATE}/variants.json", f"{STATE}/variants.json.old")
         self.restart()
+
+    def layout(self, layout, tiles, fit=()):
+        self.apply(*self.checked(layout, tiles, fit))
+
+    # ---- saved layouts: a name for a shape, the camera in each tile and Fill or Fit
+
+    def saved(self, cfg):
+        """The saved layouts in the config. Anything a hand edit has left malformed is skipped."""
+        return [p for p in cfg.get("savedLayouts") or []
+                if isinstance(p, dict) and isinstance(p.get("name"), str) and str(p.get("layout")) in LAYOUT_TILES
+                and isinstance(p.get("tiles"), list) and isinstance(p.get("fit", []), list)]
+
+    def listing(self, cfg=None):
+        cfg = cfg if cfg is not None else read_json(CONFIG, {})
+        now_layout = str(cfg.get("layout") or "")
+        now_tiles = padded([str(t) for t in cfg.get("cameras") or []], LAYOUT_TILES.get(now_layout, 0))
+        now_fit = {str(n) for n in cfg.get("fit") or []} & set(now_tiles)
+        usable = {c["name"] for c in self.cameras() if c["usable"]}
+        out = []
+        for p in self.saved(cfg):
+            # a camera that is gone leaves its tile empty when the layout is used, so compare it that way
+            tiles = padded([t if t in usable else "" for t in (str(t) for t in p["tiles"])], LAYOUT_TILES[str(p["layout"])])
+            fit = {str(n) for n in p.get("fit", [])} & set(tiles)
+            out.append({"name": p["name"], "layout": str(p["layout"]), "cameras": len({t for t in tiles if t}),
+                        "current": str(p["layout"]) == now_layout and tiles == now_tiles and fit == now_fit})
+        return out
+
+    def save_layout(self, name, layout, tiles, fit=()):
+        name = " ".join(str(name or "").split())
+        if not name or len(name) > NAME_MAX:
+            raise Problem(f"Give the layout a name of up to {NAME_MAX} characters.")
+        layout, tiles, fit = self.checked(layout, tiles, fit)
+        cfg = read_json(CONFIG, {})
+        saved = self.saved(cfg)
+        entry = {"name": name, "layout": layout, "tiles": tiles, "fit": fit}
+        same = [i for i, p in enumerate(saved) if p["name"].casefold() == name.casefold()]
+        if same:
+            saved[same[0]] = entry  # the same name replaces that layout, where it stands in the list
+        elif len(saved) >= MAX_SAVED:
+            raise Problem("Delete a saved layout first.")
+        else:
+            saved.append(entry)
+        cfg["savedLayouts"] = saved
+        write_private(CONFIG, json.dumps(cfg, indent=2))
+        return {"name": name}
+
+    def find_saved(self, cfg, name):
+        want = str(name or "").strip().casefold()
+        found = [p for p in self.saved(cfg) if p["name"].casefold() == want]
+        if not found:
+            raise Problem("No saved layout has that name.")
+        return found[0]
+
+    def use_layout(self, name):
+        found = self.find_saved(read_json(CONFIG, {}), name)
+        usable = {c["name"] for c in self.cameras() if c["usable"]}
+        wanted = [str(t) for t in found["tiles"]]
+        missing = list(dict.fromkeys(t for t in wanted if t and t not in usable))
+        tiles = [t if t in usable else "" for t in wanted]
+        if not any(tiles):
+            raise Problem("None of that layout's cameras are in UniFi Protect now.")
+        self.apply(str(found["layout"]), padded(tiles, LAYOUT_TILES[str(found["layout"])]),
+                   sorted({str(n) for n in found.get("fit", [])} & usable))
+        return {"name": found["name"], "missing": missing}
+
+    def delete_layout(self, name):
+        cfg = read_json(CONFIG, {})
+        found = self.find_saved(cfg, name)
+        cfg["savedLayouts"] = [p for p in self.saved(cfg) if p is not found]
+        write_private(CONFIG, json.dumps(cfg, indent=2))
 
     def tv(self, enabled, off, on, stop=False):
         timers = ("pi-view-tv-off.timer", "pi-view-tv-on.timer")
@@ -601,6 +685,10 @@ class Handler(BaseHTTPRequestHandler):
             actions = {
                 "/api/connect": lambda: self.wall.connect(body.get("console", ""), body.get("key", "")),
                 "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles"), body.get("fit", [])),
+                "/api/layout-save": lambda: self.wall.save_layout(body.get("name"), body.get("layout"), body.get("tiles"),
+                                                                  body.get("fit", [])),
+                "/api/layout-use": lambda: self.wall.use_layout(body.get("name")),
+                "/api/layout-delete": lambda: self.wall.delete_layout(body.get("name")),
                 "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", ""),
                                                 bool(body.get("stopCameras"))),
                 "/api/auto-restart": lambda: self.wall.auto_restart(body.get("enabled")),
@@ -634,6 +722,22 @@ def command(args):
         ips, name = addresses()
         print(f"Code: {code[:3]} {code[3:]}   (works once, within {CODE_LIFE // 60} minutes)")
         print(f"Open: {'  or  '.join([*ips, name])}")
+    elif args == ["layouts"]:
+        saved = Wall().listing()
+        if not saved:
+            return print("No layouts are saved. Arrange the wall on the web page, then use Save as layout.")
+        width = max(len(p["name"]) for p in saved)
+        for p in saved:
+            print(f"{p['name']:<{width}}  {p['cameras']} camera{'' if p['cameras'] == 1 else 's'}"
+                  f"{'  (showing now)' if p['current'] else ''}")
+    elif len(args) >= 2 and args[0] == "layout":
+        try:
+            done = Wall().use_layout(" ".join(args[1:]))
+        except Problem as e:
+            sys.exit(str(e))
+        print(f"Switched to {done['name']}.")
+        if done["missing"]:
+            print(f"Not in UniFi Protect now, so those tiles are empty: {', '.join(done['missing'])}")
     elif args == ["pairings"]:
         known = sessions()
         if not known:

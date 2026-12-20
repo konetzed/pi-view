@@ -51,7 +51,9 @@ computer, type the code, then:
    Protect).
 2. **Lay out the wall:** pick 1, 4, 6, 9 or 16 cameras and choose which goes where. A camera that is not
    16:9, such as a 4:3 doorbell, gets a choice: **Fill** crops it to cover the tile, **Fit** shows the whole
-   picture with bars.
+   picture with bars. To keep an arrangement, type a name and click **Save as layout**; it then appears under
+   **Saved layouts**, and one click brings it back (the wall restarts). A layout remembers the shape, the camera in
+   each tile, and Fill or Fit. If a camera has since gone from Protect, its tile is left empty and the page says so. From a shell: `pi-view layouts` lists them and `pi-view layout NAME` switches.
 3. **TV schedule:** set when the TV goes off and on.
 
 The same page shows how many tiles are playing, and can restart, check for updates, upgrade and roll back.

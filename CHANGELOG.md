@@ -2,6 +2,11 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.4
+- Saved layouts: give the wall's arrangement a name, then switch back to it with one click
+- A saved layout keeps the shape, the camera in each tile, and Fill or Fit
+- `pi-view layouts` and `pi-view layout NAME` do the same from a shell
+
 ## 0.3.3
 - If the Pi's video decoder crashes and the wall stays down, the Pi saves a debug bundle and restarts itself
 - Debug bundles for asking for help: logs and tile states with addresses and keys removed, and each camera labelled

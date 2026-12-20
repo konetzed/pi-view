@@ -41,6 +41,13 @@ COMMANDS = {
                       "install.sh again."),
     "restart": ("restart", "restart the wall (tiles are closed one at a time)",
                 "Restarts the wall service. Use it after editing config.json by hand. The web page's Save does the same."),
+    "layouts": ("layouts", "list the saved layouts",
+                "Lists the layouts saved on the web page (Save as layout), with the number of cameras in each and which\n"
+                "one is showing now."),
+    "layout": ("layout NAME", "switch the wall to a saved layout",
+               "Switches to the saved layout called NAME (see 'pi-view layouts'; capitals do not matter, and a name with\n"
+               "spaces works with or without quotes). The wall restarts, closing the tiles one at a time. A camera that\n"
+               "UniFi Protect no longer has leaves its tile empty, and this says so."),
     "stop": ("stop", "stop the wall", "Stops the wall until you run 'pi-view start' or the Pi restarts."),
     "start": ("start", "start the wall again", "Starts the wall service."),
     "tv": ("tv on|off|status", "switch the TV on or off over HDMI-CEC now, or ask what it is doing",
@@ -66,7 +73,7 @@ COMMANDS = {
 }
 GROUPS = [("Looking", ["status", "health", "stats", "drops", "problems"]),
           ("Debugging", ["debug", "restart-check"]),
-          ("The wall and the TV", ["restart", "stop", "start", "tv"]),
+          ("The wall and the TV", ["restart", "layouts", "layout", "stop", "start", "tv"]),
           ("Pairing a browser", ["code", "pairings", "unpair"]),
           ("Versions", ["version", "check", "upgrade", "rollback"])]
 
@@ -122,6 +129,7 @@ def main(args):
     cmd, rest = (args[0] if args else "help"), args[1:]
     simple = {
         "health": ("tiles.py", ["health"]), "stats": ("tiles.py", ["stats"]),
+        "layouts": ("web.py", ["layouts"]), "layout": ("web.py", ["layout"]),
         "code": ("web.py", ["code"]), "pairings": ("web.py", ["pairings"]), "unpair": ("web.py", ["unpair"]),
         "debug": ("debug.py", ["bundle"]), "problems": ("debug.py", ["problems"]),
         "restart-check": ("debug.py", ["restart-check"]),
@@ -142,6 +150,8 @@ def main(args):
         script, fixed = simple[cmd]
         if cmd == "unpair" and len(rest) != 1:
             sys.exit("pi-view unpair ID|all  (see pi-view pairings)")
+        if cmd == "layout" and not rest:
+            sys.exit("pi-view layout NAME  (see pi-view layouts)")
         if cmd == "tv" and rest not in (["on"], ["off"], ["status"]):
             sys.exit("pi-view tv on|off|status")
         run(script, *fixed, *rest)

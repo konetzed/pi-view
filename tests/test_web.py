@@ -327,7 +327,7 @@ class Web(unittest.TestCase):
                                                   "fit": ["Front door", "nobody"]})[0], 200)
         with open(f"{self.home}/.config/pi-view/config.json") as f:
             self.assertEqual(json.load(f), {"console": "192.0.2.1", "layout": "4",
-                                            "cameras": ["Front door", "", "<b>odd</b>"], "fit": ["Front door"]})
+                                            "cameras": ["Front door", "", "<b>odd</b>", ""], "fit": ["Front door"]})
         self.assertIn("restart pi-view.service", self.read("calls"))
 
         status, text = self.ask("/api/state")
@@ -336,6 +336,91 @@ class Web(unittest.TestCase):
         self.assertEqual([c["name"] for c in state["cameras"] if c["usable"]], ["Front door", "Driveway", "<b>odd</b>"])
         self.assertNotIn("good-test-key", text)
         self.assertNotIn("secretstreamtoken", text)
+
+    def config(self):
+        with open(f"{self.home}/.config/pi-view/config.json") as f:
+            return json.load(f)
+
+    def test_saved_layouts_are_saved_switched_replaced_and_deleted(self):
+        self.pair()
+        self.assertEqual(self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})[0], 200)
+        self.assertEqual(json.loads(self.ask("/api/state")[1])["saved"], [])
+        pair = {"layout": "4", "tiles": ["Front door", "Driveway", "", ""], "fit": ["Front door", "nobody"]}
+        self.assertEqual(self.ask("/api/layout-save", {"name": "  Out   front ", **pair})[0], 200)
+        self.assertNotIn("restart pi-view.service", self.read("calls"))  # saving a layout leaves the wall alone
+        self.assertNotIn("layout", self.config())
+        self.assertEqual(self.config()["savedLayouts"], [{"name": "Out front", "layout": "4", "fit": ["Front door"],
+                                                         "tiles": ["Front door", "Driveway", "", ""]}])
+        everything = {"layout": "9", "tiles": ["Driveway", "Front door", "<b>odd</b>"]}
+        self.assertEqual(self.ask("/api/layout-save", {"name": "All three", **everything})[0], 200)
+        # the same name, in other capitals, replaces the first where it stands
+        self.assertEqual(self.ask("/api/layout-save", {"name": "OUT FRONT", "layout": "1", "tiles": ["Driveway"]})[0], 200)
+        names = [(p["name"], p["layout"]) for p in self.config()["savedLayouts"]]
+        self.assertEqual(names, [("OUT FRONT", "1"), ("All three", "9")])
+
+        # what the page needs: a count, and which one is showing now
+        self.assertEqual(self.ask("/api/layout-use", {"name": "all three"})[0], 200)
+        self.assertIn("restart pi-view.service", self.read("calls"))
+        saved = json.loads(self.ask("/api/state")[1])["saved"]
+        self.assertEqual(saved, [{"name": "OUT FRONT", "layout": "1", "cameras": 1, "current": False},
+                                 {"name": "All three", "layout": "9", "cameras": 3, "current": True}])
+        self.assertEqual(self.config()["layout"], "9")
+        self.assertEqual(self.config()["cameras"], ["Driveway", "Front door", "<b>odd</b>"] + [""] * 6)
+        # changing the wall by hand means none of them is showing
+        self.ask("/api/layout", {"layout": "9", "tiles": ["Front door", "Driveway", "<b>odd</b>"]})
+        self.assertFalse(any(p["current"] for p in json.loads(self.ask("/api/state")[1])["saved"]))
+
+        for bad in ({"name": ""}, {"name": "x" * 41}, {"name": "A", "layout": "7", "tiles": ["Driveway"]},
+                    {"name": "A", "layout": "4", "tiles": ["", "", "", ""]}, {"name": "A", "layout": "4", "tiles": ["Gone"]}):
+            self.assertEqual(self.ask("/api/layout-save", {"layout": "4", "tiles": ["Driveway"], **bad})[0], 400, bad)
+        self.assertIn("No saved layout", self.ask("/api/layout-use", {"name": "nothing"})[1])
+        self.assertEqual(self.ask("/api/layout-delete", {"name": "out front"})[0], 200)
+        self.assertEqual([p["name"] for p in self.config()["savedLayouts"]], ["All three"])
+        self.assertEqual(self.ask("/api/layout-delete", {"name": "out front"})[0], 400)
+        for path in ("/api/layout-save", "/api/layout-use", "/api/layout-delete"):
+            self.cookie = ""
+            self.assertEqual(self.ask(path, {"name": "All three"})[0], 401)
+
+    def test_a_saved_layout_tells_which_camera_is_gone(self):
+        self.pair()
+        self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})
+        cfg = self.config()
+        cfg["savedLayouts"] = [
+            {"name": "Old", "layout": "4", "tiles": ["Driveway", "Side door", "Front door", "Garage"], "fit": ["Side door", "Front door"]},
+            {"name": "Lost", "layout": "4", "tiles": ["Side door", "", "", ""], "fit": []},
+            {"name": "Broken", "layout": "42", "tiles": []}, "junk"]
+        with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
+            json.dump(cfg, f)
+        self.assertEqual([p["name"] for p in json.loads(self.ask("/api/state")[1])["saved"]], ["Old", "Lost"])
+        status, text = self.ask("/api/layout-use", {"name": "Old"})
+        self.assertEqual((status, json.loads(text)["missing"]), (200, ["Side door", "Garage"]))
+        self.assertEqual(self.config()["cameras"], ["Driveway", "", "Front door", ""])
+        self.assertEqual(self.config()["fit"], ["Front door"])
+        shown = {p["name"]: (p["cameras"], p["current"]) for p in json.loads(self.ask("/api/state")[1])["saved"]}
+        self.assertEqual(shown, {"Old": (2, True), "Lost": (0, False)})  # a camera that is gone is not counted
+        before = self.read("calls")
+        status, text = self.ask("/api/layout-use", {"name": "Lost"})
+        self.assertEqual(status, 400)
+        self.assertIn("None of that layout", text)
+        self.assertEqual(self.read("calls"), before)  # nothing to show, so the wall is left as it was
+
+    def test_saved_layouts_from_the_command_line(self):
+        self.pair()
+        self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})
+        run = lambda *a: subprocess.run([sys.executable, "-I", f"{self.app}/web.py", *a], env=self.env, capture_output=True, text=True)
+        self.assertIn("No layouts are saved", run("layouts").stdout)
+        self.ask("/api/layout-save", {"name": "Out front", "layout": "4", "tiles": ["Front door", "Driveway", "", ""]})
+        r = run("layouts")
+        self.assertIn("Out front", r.stdout)
+        self.assertIn("2 cameras", r.stdout)
+        self.assertNotIn("showing now", r.stdout)
+        r = run("layout", "out", "front")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "Switched to Out front."))
+        self.assertIn("(showing now)", run("layouts").stdout)
+        self.assertIn("restart pi-view.service", self.read("calls"))
+        r = run("layout", "nothing")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("No saved layout", r.stderr)
 
     def test_a_hand_written_grid_is_shown_as_it_is(self):
         os.makedirs(f"{self.home}/.config/pi-view", exist_ok=True)

@@ -29,6 +29,12 @@ button:disabled{opacity:.5;cursor:default}
 .ok{color:var(--good);font-size:14px}
 #wall{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:repeat(12,minmax(0,1fr));gap:3px;aspect-ratio:16/9;margin-top:10px}
 #wall>div{background:var(--tile);border-radius:6px;display:flex;flex-direction:column;gap:4px;align-items:center;justify-content:center;min-width:0;min-height:0;padding:2px;overflow:hidden;container-type:size}
+.chip{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.chip button{border:0;background:transparent;border-radius:8px}
+.chip .del{color:var(--soft);padding:6px 8px}
+.chip.now{border-color:var(--on);background:var(--onbg);color:var(--on)}
+.chip small{color:var(--soft);font-size:11px;margin-left:6px}
+.chip.now small{color:inherit}
 .shape{font-size:11px;line-height:1.3;text-align:center;color:var(--warn);background:var(--warnbg);border-radius:6px;padding:2px 6px}
 .choice{display:flex;gap:4px}
 .choice button{font-size:11px;line-height:1.2;padding:2px 10px}
@@ -83,10 +89,19 @@ button:disabled{opacity:.5;cursor:default}
 <div id="layoutblock" hidden>
 <h2>2. Lay out the wall</h2>
 <section>
+<div id="savedblock">
+<label style="margin-top:0">Saved layouts</label>
+<div class="row" id="saved" style="margin-top:6px"></div>
+<p class="note" id="savedhelp">Click a layout to switch the wall to it now. A layout keeps the shape, which camera is in each tile, and Fill or Fit.</p>
+<p id="usemsg" class="err" style="font-size:13px;margin:6px 0 0" role="status"></p>
+<hr style="border:0;border-top:1px solid var(--line);margin:14px 0 12px">
+</div>
 <div class="row" id="presets" style="margin-top:0"></div>
 <div id="wall"></div>
 <p class="note" id="shapehelp" hidden></p>
 <div class="row"><button id="save" class="go">Save and start the wall</button><span id="savemsg"></span></div>
+<div class="row"><span class="note" style="margin:0">or</span><input id="layoutname" type="text" maxlength="40" placeholder="Name, such as All nine" aria-label="Name for this layout" style="width:14em"><button id="savelayout">Save as layout</button><span id="layoutmsg"></span></div>
+<p class="note">A name that is already saved is replaced. Saving a layout does not change the wall.</p>
 <p class="note">Large tiles use the camera's Medium stream and small ones Low. 16 is the most a Pi 4 has played. 4K is never used.</p>
 </section>
 </div>
@@ -119,7 +134,7 @@ button:disabled{opacity:.5;cursor:default}
 const $ = id => document.getElementById(id);
 const grid = n => [...Array(n * n)].map((_, i) => [(i % n) * 12 / n, Math.floor(i / n) * 12 / n, 12 / n, 12 / n]);
 const LAYOUTS = {"1": grid(1), "4": grid(2), "6": [[0,0,8,8],[8,0,4,4],[8,4,4,4],[0,8,4,4],[4,8,4,4],[8,8,4,4]], "9": grid(3), "16": grid(4)};
-let cameras = [], layout = "9", tiles = [], fit = new Set(), loaded = false, wallTouched = false, running = "";
+let cameras = [], layout = "9", tiles = [], fit = new Set(), loaded = false, wallTouched = false, redraw = false, running = "";
 
 async function call(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
@@ -191,6 +206,54 @@ Object.keys(LAYOUTS).forEach(k => {
   b.onclick = () => { layout = k; wallTouched = true; drawWall(); };
   $("presets").appendChild(b);
 });
+
+// The saved layouts: one click switches the wall, the cross removes the saved copy only.
+let savedKey = "";
+function showSaved(list) {
+  const key = JSON.stringify(list);
+  if (key === savedKey) return;
+  savedKey = key;
+  $("saved").textContent = "";
+  $("saved").hidden = !list.length;
+  $("savedhelp").textContent = list.length ? "Click a layout to switch the wall to it now. A layout keeps the shape, which camera is in each tile, and Fill or Fit."
+    : "No layouts are saved yet. Arrange the wall, type a name below and click Save as layout. Then one click brings that arrangement back.";
+  list.forEach(item => {
+    const chip = document.createElement("span"), pick = document.createElement("button"), del = document.createElement("button"), count = document.createElement("small");
+    chip.className = "chip" + (item.current ? " now" : "");
+    pick.textContent = item.name;
+    count.textContent = (item.current ? "showing now · " : "") + item.cameras + (item.cameras === 1 ? " camera" : " cameras");
+    pick.appendChild(count);
+    pick.onclick = () => useLayout(item.name, pick);
+    del.className = "del";
+    del.textContent = "×";
+    del.title = `Delete the saved layout ${item.name}`;
+    del.setAttribute("aria-label", `Delete ${item.name}`);
+    del.onclick = () => dropLayout(item.name, del);
+    chip.append(pick, del);
+    $("saved").appendChild(chip);
+  });
+}
+
+async function useLayout(name, button) {
+  button.disabled = true;
+  say("usemsg", "Switching. The tiles close one at a time.", true);
+  try {
+    const done = await call("/api/layout-use", {name});
+    wallTouched = false;
+    redraw = true;  // the editor below shows the layout just switched to
+    const gone = done.missing || [];
+    say("usemsg", `Switched to ${done.name}.` + (gone.length ? ` ${gone.join(", ")} ${gone.length === 1 ? "is" : "are"} no longer in UniFi Protect, so ${gone.length === 1 ? "its tile is" : "those tiles are"} empty.` : ""), !gone.length);
+    await refresh();
+  } catch (e) { say("usemsg", e.message, false); }
+  finally { button.disabled = false; }
+}
+
+async function dropLayout(name, button) {
+  button.disabled = true;
+  try { await call("/api/layout-delete", {name}); say("usemsg", `Deleted ${name}.`, true); await refresh(); }
+  catch (e) { say("usemsg", e.message, false); }
+  finally { button.disabled = false; }
+}
 
 // Fill the tiles with cameras not yet placed, so a first setup needs no picking.
 function suggest() {
@@ -305,11 +368,13 @@ function show(state) {
   showClock(state.clock);
   showProblems(state);
   $("key").placeholder = state.hasKey ? "Saved. Leave empty to keep it." : "";
-  if ((!loaded || changed) && !wallTouched) {
+  if (redraw || ((!loaded || changed) && !wallTouched)) {
+    redraw = false;
     fit = new Set(state.fit);
     if (state.layout) { layout = state.layout; tiles = [...state.tiles]; } else suggest();
     drawWall();
   } else if (changed) drawWall();
+  showSaved(state.saved || []);
   $("layoutblock").hidden = !cameras.some(c => c.usable);
   $("statusblock").hidden = !state.configured;
   $("playing").textContent = !s.running ? "The wall is stopped" : s.tvOff && state.tv.stopCameras ? "Cameras stopped while the TV is off" : s.playing ? `${s.playing[0]} of ${s.playing[1]} tiles playing` : "The wall is starting";
@@ -341,6 +406,11 @@ $("save").onclick = () => act($("save"), "savemsg", "Starting the wall.", "Saved
   await call("/api/layout", {layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || ""), fit: [...fit]});
   wallTouched = false;
 });
+$("savelayout").onclick = () => {
+  if (!$("layoutname").value.trim()) return say("layoutmsg", "Type a name first.", false);
+  act($("savelayout"), "layoutmsg", "Saving.", "Saved.", () => call("/api/layout-save", {name: $("layoutname").value, layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || ""), fit: [...fit]}));
+};
+$("layoutname").oninput = () => { $("layoutmsg").textContent = ""; };
 $("savetv").onclick = () => act($("savetv"), "tvmsg", "Saving.", "Saved.", () => call("/api/tv", {enabled: $("tvon").checked, off: $("off").value, on: $("on").value, stopCameras: $("stopcams").checked}));
 $("restart").onclick = () => act($("restart"), "statusmsg", "Restarting.", "Restarted.", () => call("/api/restart", {}));
 $("upgrade").onclick = () => act($("upgrade"), "statusmsg", "Starting.", "Upgrading. The wall restarts in a moment.", () => call("/api/upgrade", {}));
