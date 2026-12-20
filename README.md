@@ -38,10 +38,24 @@ Log in automatically on the console:
 sudo raspi-config nonint do_boot_behaviour B2
 ```
 
-In `/boot/firmware/config.txt`, add `gpu_mem=256` under the last `[all]` line. Without it, extra
-tiles stay black.
+### GPU memory (required)
 
-Start the compositor on the first console by adding this to `~/.profile`:
+The video decoder takes its buffers from the GPU's share of memory, and the default share is too small
+for a wall: extra tiles stay black. Set it to 256 MB (this does nothing if `gpu_mem` is already set):
+
+```bash
+grep -q '^gpu_mem=' /boot/firmware/config.txt || printf '\n[all]\ngpu_mem=256\n' | sudo tee -a /boot/firmware/config.txt
+```
+
+It takes effect after a reboot. To check it, this should print `reloc_total=236M`:
+
+```bash
+vcgencmd get_mem reloc_total
+```
+
+### Start the desktop on the console
+
+Add this to `~/.profile` to start the compositor on the first console:
 
 ```sh
 if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then

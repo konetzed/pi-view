@@ -186,6 +186,14 @@ def restart(n, quality, hwdec):
     print(f"restarted tile {n} ({ORDER[n - 1]}): quality={quality} hwdec={hwdec}")
 
 
+def shutting_down():
+    """True while the players are ending because the wall is going away, not because a stream dropped."""
+    if labwc_pid() is None:
+        return True
+    r = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True)
+    return r.stdout.strip() == "stopping"
+
+
 WATCH_PID = f"{DIR}/watch.pid"
 DROPS = f"{DIR}/drops.log"
 TV_OFF = f"{DIR}/tv-off"  # exists while tv.py has put the TV in standby
@@ -211,6 +219,8 @@ def watch(quality, hwdec):
     last_pos, moved_at = {}, {}   # tile -> last time-pos seen / when it last changed
     next_check = {}               # tile -> when to query it next
     term_at = {}                  # tile -> when we sent SIGTERM to a stalled player (SIGKILL follows if it lingers)
+    SETTLE = 2                    # seconds a player must have been gone before it counts as a drop
+    gone = {}                     # tile -> when its player was first seen gone
     while True:
         try:
             pids = [int(x) for x in open(PIDS).read().split()]
@@ -244,15 +254,21 @@ def watch(quality, hwdec):
                         os.kill(pid, signal.SIGTERM)
                         term_at[i] = now
                 continue
-            up = now - last_start.get(i, now)
+            # A stop or a shutdown ends the players too, sometimes before this process is told. Wait, then check.
+            seen = gone.setdefault(i, now)
+            if now - seen < SETTLE or shutting_down():
+                continue
+            del gone[i]
+            up = seen - last_start.get(i, seen)
             fails[i] = fails.get(i, 0) + 1 if up < 60 else 1
             delay = min(3 * 2 ** (fails[i] - 1), 60)
             if i in term_at:
                 del term_at[i]  # the stall was already logged; this is just the player we stopped
             else:
-                with open(DROPS, "a") as f:  # logged the moment the drop is seen, not after the restart delay
-                    f.write(f"{time.strftime('%H:%M:%S')} tile {i + 1} {ORDER[i]} ended after {up:.0f}s; restart in {delay}s\n")
-            pending[i] = now + delay
+                with open(DROPS, "a") as f:  # stamped with when it was seen, not when it is restarted
+                    at = time.strftime("%H:%M:%S", time.localtime(seen))
+                    f.write(f"{at} tile {i + 1} {ORDER[i]} ended after {up:.0f}s; restart in {delay}s\n")
+            pending[i] = seen + delay
         for i, when in list(pending.items()):
             if now >= when:
                 pids[i] = launch(i, quality, hwdec, env, by_name)

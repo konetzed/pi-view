@@ -95,7 +95,13 @@ class PiView(unittest.TestCase):
         self.addCleanup(self.labwc.kill)
         self.script("mpv", FAKE_MPV)
         self.script("systemctl", FAKE_SYSTEMCTL)
-        self.script("pgrep", f"print({self.labwc.pid})")
+        self.script("pgrep", f"""
+            try:
+                if open("/proc/{self.labwc.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z":
+                    print({self.labwc.pid})
+            except OSError:
+                pass
+            """)
         self.env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", REPO=REPO,
                         PATH=f"{self.home}/bin:{os.environ['PATH']}")
         names = [f"cam {i}" for i in range(4)]
@@ -153,6 +159,53 @@ class PiView(unittest.TestCase):
         time.sleep(1)
         for pid in pids:
             self.assertFalse(alive(pid), f"player {pid} is still running")
+
+    def test_only_real_drops_are_logged(self):
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env,
+                                   stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        state = f"{self.home}/.local/state/pi-view"
+
+        def players():
+            with open(f"{state}/tiles.pids") as f:
+                return [int(x) for x in f.read().split()]
+
+        def drops():
+            try:
+                with open(f"{state}/drops.log") as f:
+                    return f.read().splitlines()
+            except FileNotFoundError:
+                return []
+
+        first = players()[0]
+        os.kill(first, signal.SIGKILL)  # one stream drops while everything else is fine
+        time.sleep(7)
+        self.assertEqual(len(drops()), 1, drops())
+        self.assertNotEqual(players()[0], first)
+
+        for pid in players():  # a stop: the players end just before the service is told
+            os.kill(pid, signal.SIGKILL)
+        time.sleep(0.5)
+        service.send_signal(signal.SIGTERM)
+        service.wait(10)
+        self.assertEqual(len(drops()), 1, drops())
+
+    def test_no_drops_logged_when_the_compositor_goes(self):
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env,
+                                   stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        with open(f"{self.home}/.local/state/pi-view/tiles.pids") as f:
+            pids = [int(x) for x in f.read().split()]
+        self.labwc.kill()  # what a reboot does first: the screen goes, then the players
+        self.labwc.wait()
+        for pid in pids:
+            os.kill(pid, signal.SIGKILL)
+        time.sleep(5)
+        self.assertFalse(os.path.exists(f"{self.home}/.local/state/pi-view/drops.log"))
+        service.send_signal(signal.SIGTERM)
+        service.wait(10)
 
     def test_install_upgrade_rollback_and_bad_release(self):
         for tag in ("v0.1.0", "v0.1.1"):
