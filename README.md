@@ -53,7 +53,8 @@ computer, type the code, then:
    picture with bars.
 3. **TV schedule:** set when the TV goes off and on.
 
-The same page shows how many tiles are playing, and can restart, upgrade and roll back. To pair another
+The same page shows how many tiles are playing, and can restart, check for updates, upgrade and roll back.
+After an upgrade it lists what changed (from `CHANGELOG.md`) and asks you to reload. To pair another
 browser later, use "Show code on TV".
 
 Over SSH you can pair without seeing the TV, and manage the paired browsers:

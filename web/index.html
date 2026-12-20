@@ -52,12 +52,17 @@ button:disabled{opacity:.5;cursor:default}
 </div>
 
 <div id="app" hidden>
+<section id="updated" role="status" hidden style="margin-top:12px">
+<div class="row between" style="margin-top:0"><span><strong class="ok" id="updatedtitle"></strong><br><span class="note" id="updatedfacts"></span></span><button id="seen" class="go"></button></div>
+<ul id="changes" style="font-size:14px;margin:8px 0 0;padding-left:20px"></ul>
+<p class="note" id="updatedhint"></p>
+</section>
 <div id="statusblock" hidden>
 <h2>Status</h2>
 <section>
 <div class="row between"><strong id="playing"></strong><button id="restart">Restart wall</button></div>
 <p class="note" id="facts"></p>
-<div class="row between"><span class="note" id="version"></span><span><button id="upgrade">Upgrade</button> <button id="rollback">Roll back</button></span></div>
+<div class="row between"><span class="note" id="version"></span><span><button id="check">Check for updates</button> <button id="upgrade">Upgrade</button> <button id="rollback">Roll back</button></span></div>
 <p class="note" id="updatelog" style="white-space:pre-wrap"></p>
 <p id="statusmsg" class="err"></p>
 </section>
@@ -86,6 +91,8 @@ button:disabled{opacity:.5;cursor:default}
 <section>
 <label style="font-size:15px;color:inherit"><input type="checkbox" id="tvon"> Turn the TV off at night</label>
 <div class="row">Off at <input type="time" id="off"> on again at <input type="time" id="on"></div>
+<p class="note" id="clock"></p>
+<p class="err" id="clockwarn" hidden></p>
 <div class="row"><button id="savetv">Save times</button><span id="tvmsg"></span></div>
 </section>
 </div>
@@ -182,12 +189,39 @@ function after(a, b) {
   return x.length === 3 && y.length === 3 && i >= 0 && x[i] > y[i];
 }
 
+// Say so when the Pi's version is not the one this browser last knew.
+function notice(s) {
+  const stale = s.version !== running;  // this page came from another version than the Pi now runs
+  const from = stale ? running : s.from;
+  const due = !s.updating && Boolean(from) && from !== s.version && (stale || localStorage.getItem("seen") !== s.version);
+  $("updated").hidden = !due;
+  if (!due) return;
+  const back = after(from, s.version);
+  $("updatedtitle").textContent = back ? "pi-view was rolled back" : "pi-view was upgraded";
+  $("updatedfacts").textContent = `${from} to ${s.version}` + (s.playing ? ` · ${s.playing[0]} of ${s.playing[1]} tiles playing` : "");
+  $("changes").textContent = "";
+  (back ? [] : s.changes || []).forEach(text => $("changes").appendChild(document.createElement("li")).textContent = text);
+  $("seen").textContent = stale ? "Reload" : "OK";
+  $("updatedhint").textContent = stale ? "Reload the page to use the new version." : "";
+  $("seen").onclick = () => { localStorage.setItem("seen", s.version); if (stale) location.reload(); else $("updated").hidden = true; };
+}
+
+// The schedule runs on the Pi's clock: say what that is, and when it is not the browser's.
+function showClock(c) {
+  const at = (date, zone) => date.toLocaleTimeString([], {hour: "numeric", minute: "2-digit", timeZone: zone});
+  const pi = at(new Date((c.epoch + c.offset * 60) * 1000), "UTC");
+  const name = /^[+-]/.test(c.short) || c.short === c.zone ? c.zone : `${c.zone} (${c.short})`;
+  $("clock").textContent = `These times are on the Pi's clock: ${name}, where it is ${pi} now. To change the time zone, run sudo raspi-config on the Pi.`;
+  const differs = -new Date(c.epoch * 1000).getTimezoneOffset() !== c.offset;
+  $("clockwarn").hidden = !differs;
+  $("clockwarn").textContent = differs ? `This device is in another time zone: it is ${at(new Date(c.epoch * 1000))} here.` : "";
+}
+
 function show(state) {
   $("pairing").hidden = state.paired;
   $("app").hidden = !state.paired;
   if (!state.paired) return;
-  if (running && state.status.version !== running) return location.reload();  // upgraded or rolled back: get its page
-  running = state.status.version;
+  running = running || state.status.version;
   const s = state.status, changed = JSON.stringify(cameras) !== JSON.stringify(state.cameras);
   cameras = state.cameras;
   if (!loaded) {
@@ -196,6 +230,7 @@ function show(state) {
     $("off").value = state.tv.off;
     $("on").value = state.tv.on;
   }
+  showClock(state.clock);
   $("key").placeholder = state.hasKey ? "Saved. Leave empty to keep it." : "";
   if ((!loaded || changed) && !wallTouched) {
     fit = new Set(state.fit);
@@ -207,7 +242,9 @@ function show(state) {
   $("playing").textContent = !s.running ? "The wall is stopped" : s.playing ? `${s.playing[0]} of ${s.playing[1]} tiles playing` : "The wall is starting";
   $("facts").textContent = [s.temp === null ? "" : `${s.temp} °C`, s.drops ? `${s.drops} drops today` : "no drops today", s.tvOff ? "TV off by schedule" : "TV on"].filter(Boolean).join(" · ");
   const newer = s.latest && after(s.latest, s.version);
-  $("version").textContent = `pi-view ${s.version}` + (newer ? ` · ${s.latest} available` : "");
+  $("version").textContent = `pi-view ${s.version}` + (newer ? ` · ${s.latest} available` : s.checkError ? " · could not check for updates" : "");
+  $("version").title = s.checkError || "";
+  notice(s);
   $("upgrade").disabled = !newer;
   $("rollback").hidden = !s.previous;
   $("rollback").textContent = `Roll back to ${s.previous}`;
@@ -234,6 +271,17 @@ $("save").onclick = () => act($("save"), "savemsg", "Starting the wall.", "Saved
 $("savetv").onclick = () => act($("savetv"), "tvmsg", "Saving.", "Saved.", () => call("/api/tv", {enabled: $("tvon").checked, off: $("off").value, on: $("on").value}));
 $("restart").onclick = () => act($("restart"), "statusmsg", "Restarting.", "Restarted.", () => call("/api/restart", {}));
 $("upgrade").onclick = () => act($("upgrade"), "statusmsg", "Starting.", "Upgrading. The wall restarts in a moment.", () => call("/api/upgrade", {}));
+$("check").onclick = async () => {
+  $("check").disabled = true;
+  say("statusmsg", "Checking.", true);
+  try {
+    await call("/api/check-update", {});
+    const s = (await call("/api/state")).status;
+    say("statusmsg", after(s.latest, s.version) ? `${s.latest} is available.` : "You have the newest version.", true);
+    await refresh();
+  } catch (e) { say("statusmsg", e.message, false); }
+  finally { $("check").disabled = false; }
+};
 $("rollback").onclick = () => { if (confirm("Go back to the earlier version?")) act($("rollback"), "statusmsg", "Starting.", "Rolling back.", () => call("/api/rollback", {})); };
 
 refresh();

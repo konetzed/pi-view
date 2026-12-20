@@ -193,14 +193,36 @@ def setup():
     return by_name, env
 
 
+def gone_within(pid, seconds):
+    deadline = time.time() + seconds
+    while alive(pid):
+        if time.time() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def end_players(pids):
+    """Close the players one at a time. Closing them all at once has crashed the Pi's video decoder driver."""
+    for pid in pids:
+        if not alive(pid):
+            continue
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+            if not gone_within(pid, 5):
+                os.kill(pid, signal.SIGKILL)
+                gone_within(pid, 2)
+        time.sleep(0.3)  # give the driver a moment to finish with that decoder
+
+
 def start(quality, hwdec):
     by_name, env = setup()
     pids = []
     for i in range(len(ORDER)):
         pids.append(launch(i, quality, hwdec, env, by_name))
+        with open(PIDS, "w") as f:  # as they start, so a stop in the middle still finds them
+            f.write("\n".join(map(str, pids)))
         time.sleep(0.6)  # stagger so the console is not hit with nine setups at once
-    with open(PIDS, "w") as f:
-        f.write("\n".join(map(str, pids)))
     print(f"started {len(pids)} players: quality={quality} hwdec={hwdec}", flush=True)
 
 
@@ -371,20 +393,18 @@ def stop():
     except (FileNotFoundError, ProcessLookupError, ValueError):
         pass
     try:  # stop the supervisor first so it does not restart what we are about to stop
-        os.kill(int(open(WATCH_PID).read()), signal.SIGTERM)
-        os.remove(WATCH_PID)
+        supervisor = int(open(WATCH_PID).read())
+        os.kill(supervisor, signal.SIGTERM)
         print("stopped supervisor")
+        gone_within(supervisor, 90)  # the service's supervisor closes its players before it goes
+        os.remove(WATCH_PID)
     except (FileNotFoundError, ProcessLookupError, ValueError):
         pass
     try:
         pids = [int(x) for x in open(PIDS).read().split()]
     except FileNotFoundError:
         return print("no pid file; nothing started by this script")
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+    end_players(pids)
     with contextlib.suppress(FileNotFoundError):
         os.remove(PIDS)
     print("stopped", len(pids), "players")
@@ -415,10 +435,9 @@ def run():
         time.sleep(1)
 
     def quit_wall(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         with contextlib.suppress(FileNotFoundError):
-            for pid in map(int, open(PIDS).read().split()):
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGTERM)
+            end_players([int(x) for x in open(PIDS).read().split()])
         for path in (PIDS, WATCH_PID):
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)

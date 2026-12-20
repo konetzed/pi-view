@@ -7,6 +7,9 @@ ConditionPathExists=%h/.config/pi-view/streams.json
 
 [Service]
 ExecStart=/usr/bin/python3 -I %h/pi-view/tiles.py run
+# Only tiles.py is told to stop; it closes the players one at a time.
+KillMode=mixed
+TimeoutStopSec=120
 Restart=on-failure
 RestartSec=5
 

@@ -23,6 +23,16 @@ with open(os.environ["HOME"] + "/mpv.args", "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
 if os.path.exists(path):
     os.remove(path)
+import signal
+def note(what):
+    with open(os.environ["HOME"] + "/ends", "a") as f:
+        f.write(f"{what} {path}\\n")
+def end(*_):
+    note("asked")
+    time.sleep(0.3)  # closing a decoder takes a moment
+    note("gone")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, end)
 server = socket.socket(socket.AF_UNIX)
 server.bind(path)
 server.listen()
@@ -175,6 +185,19 @@ class PiView(unittest.TestCase):
         time.sleep(1)
         for pid in pids:
             self.assertFalse(alive(pid), f"player {pid} is still running")
+
+    def test_players_are_closed_one_at_a_time(self):
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env,
+                                   stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        service.send_signal(signal.SIGTERM)
+        self.assertEqual(service.wait(20), 0)
+        with open(f"{self.home}/ends") as f:
+            lines = [line.split() for line in f]
+        self.assertEqual([what for what, _ in lines], ["asked", "gone"] * 4, lines)
+        for asked, closed in zip(lines[::2], lines[1::2]):
+            self.assertEqual(asked[1], closed[1], "the next is asked only when the last has gone")
 
     def test_only_real_drops_are_logged(self):
         service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env,

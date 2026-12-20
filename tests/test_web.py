@@ -28,6 +28,17 @@ cameras[1]["size"] = [1920, 1080]
 json.dump({{"cameras": cameras}}, open(conf + "/streams.json", "w"))
 """
 
+# Stands in for GitHub's "latest release": a tag, or "limited" for its hourly limit.
+FAKE_LATEST = """
+def latest_tag():
+    import os, urllib.error
+    said = open(os.path.expanduser("~/latest")).read()
+    if said == "limited":
+        headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1797792723"}
+        raise urllib.error.HTTPError("u", 403, "limit", headers, None)
+    return said
+"""
+
 
 class Web(unittest.TestCase):
     def setUp(self):
@@ -37,12 +48,16 @@ class Web(unittest.TestCase):
         shutil.copytree(REPO, app, ignore=shutil.ignore_patterns(".git", "tests", "__pycache__"))
         with open(f"{app}/discover.py", "w") as f:
             f.write(FAKE_DISCOVER)
+        with open(f"{app}/update.py", "a") as f:  # no test asks the real GitHub
+            f.write(FAKE_LATEST)
+        with open(f"{self.home}/latest", "w") as f:
+            f.write("v9.9.9")
         os.makedirs(f"{self.home}/bin")
         os.makedirs(f"{self.home}/run")
         open(f"{self.home}/run/wayland-0", "w").close()
         record = 'printf "%%s\\n" "$0 $*" >>"$HOME/%s"'
         self.script("mpv", record % "screen" + "\nexec sleep 60")
-        self.script("systemctl", record % "calls" + '\ncase "$*" in *is-active*) echo active;; *is-enabled*) echo enabled;; esac')
+        self.script("systemctl", record % "calls" + '\ncase "$*" in *is-active*pi-view-update*) cat "$HOME/updating" 2>/dev/null;; *is-active*) echo active;; *is-enabled*) echo enabled;; esac')
         self.script("systemd-run", record % "calls")
         self.script("hostname", 'echo "192.0.2.50 10.0.0.5 fd00::1"')
         with socket.socket() as s:
@@ -150,6 +165,58 @@ class Web(unittest.TestCase):
         self.cookie = "pi_view=old-token"
         self.assertTrue(json.loads(self.ask("/api/state")[1])["paired"])
         self.assertIn("earlier", self.shell("pairings").stdout)
+
+    def status(self):
+        return json.loads(self.ask("/api/state")[1])["status"]
+
+    def test_checking_for_updates_says_why_it_failed(self):
+        self.pair()
+        self.assertEqual(self.status()["latest"], "v9.9.9")
+        with open(f"{self.home}/latest", "w") as f:
+            f.write("limited")
+        self.assertEqual(self.status()["latest"], "v9.9.9", "the last answer is kept for a few minutes")
+        code, reply = self.ask("/api/check-update", {})
+        self.assertEqual(code, 400)
+        self.assertIn("Try again after", reply)
+        status = self.status()
+        self.assertEqual((status["latest"], bool(status["checkError"])), (None, True))
+        with open(f"{self.home}/latest", "w") as f:
+            f.write("v9.9.10")
+        self.assertEqual(self.ask("/api/check-update", {})[0], 200)
+        self.assertEqual((self.status()["latest"], self.status()["checkError"]), ("v9.9.10", ""))
+
+    def test_what_changed_since_the_earlier_version(self):
+        self.pair()
+        status = self.status()
+        self.assertEqual((status["from"], status["changes"], status["updating"]), (None, [], False))
+        store = f"{self.home}/.local/share/pi-view"
+        os.makedirs(f"{store}/releases/old")
+        with open(f"{store}/releases/old/VERSION", "w") as f:
+            f.write("0.3.0\n")
+        os.symlink(f"{store}/releases/old", f"{store}/previous")
+        with open(f"{self.app}/CHANGELOG.md", "w") as f:
+            f.write("# x\n\n## 99.0.0\n- not installed\n\n## 0.3.2\n- newer\n\n## 0.3.1\n- between\n\n## 0.3.0\n- had it\n")
+        with open(f"{self.app}/VERSION", "w") as f:
+            f.write("0.3.2\n")
+        with open(f"{self.home}/updating", "w") as f:
+            f.write("active\n")
+        status = self.status()
+        self.assertEqual((status["from"], status["version"]), ("v0.3.0", "v0.3.2"))
+        self.assertEqual(status["changes"], ["newer", "between"])
+        self.assertTrue(status["updating"])
+
+    def test_the_page_is_told_the_pis_clock(self):
+        self.pair()
+        clock = json.loads(self.ask("/api/state")[1])["clock"]
+        self.assertEqual(clock["offset"], time.localtime().tm_gmtoff // 60)
+        self.assertLess(abs(clock["epoch"] - time.time()), 60)
+        self.assertTrue(clock["zone"])
+
+    def test_the_release_has_its_changelog_entry(self):
+        with open(f"{REPO}/VERSION") as f:
+            version = f.read().strip()
+        with open(f"{REPO}/CHANGELOG.md") as f:
+            self.assertIn(f"\n## {version}\n- ", f.read())
 
     def test_guessing_is_stopped(self):
         code = self.tv_code()

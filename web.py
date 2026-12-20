@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -214,6 +215,38 @@ def updater():
     return module
 
 
+def number(version):
+    """(0, 3, 1) for "v0.3.1" or "0.3.1", None for anything else."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", version or "")
+    return tuple(map(int, m.groups())) if m else None
+
+
+def changes(since, version):
+    """The CHANGELOG lines for every release after "since", up to the installed one."""
+    low, high = number(since), number(version)
+    lines, wanted = [], False
+    if low and high:
+        with contextlib.suppress(OSError), open(f"{HERE}/CHANGELOG.md", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("## "):
+                    entry = number(line[3:].strip())
+                    wanted = bool(entry) and low < entry <= high
+                elif wanted and line.startswith("- "):
+                    lines.append(line[2:].strip())
+    return lines
+
+
+def why(error):
+    """Words for a failed look at GitHub."""
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code in (403, 429) and error.headers.get("x-ratelimit-remaining") == "0":
+            reset = error.headers.get("x-ratelimit-reset", "")
+            after = f" Try again after {time.strftime('%H:%M', time.localtime(int(reset) + 59))}." if reset.isdigit() else ""
+            return f"GitHub allows only so many checks an hour from your network.{after}"
+        return f"GitHub answered with error {error.code}."
+    return "Could not reach GitHub. Is the Pi online?"
+
+
 class Wall:
     """Everything the page can read or change."""
 
@@ -275,10 +308,12 @@ class Wall:
 
         def newest():
             try:
-                return up.latest_tag()
-            except Exception:
-                return None
+                return up.latest_tag(), ""
+            except Exception as e:
+                return None, why(e)
 
+        latest, check_error = self.cached("latest", 300, newest)
+        version = up.version_of(HERE)
         previous = os.path.realpath(up.PREVIOUS) if os.path.islink(up.PREVIOUS) else None
         log = ""
         with contextlib.suppress(OSError), open(f"{STATE}/update.log") as f:
@@ -289,8 +324,13 @@ class Wall:
             "temp": temp,
             "drops": drops,
             "tvOff": os.path.exists(f"{STATE}/tv-off"),
-            "version": up.version_of(HERE),
-            "latest": self.cached("latest", 300, newest),
+            "version": version,
+            "latest": latest,
+            "checkError": check_error,
+            # for the notice after an upgrade, which waits until the updater has finished
+            "from": up.version_of(previous) if previous else None,
+            "changes": changes(up.version_of(previous), version) if previous else [],
+            "updating": systemctl("is-active", "pi-view-update.service").stdout.strip() in ("active", "activating"),
             # an earlier version without this page cannot be chosen from it
             "previous": up.version_of(previous) if previous and os.path.exists(f"{previous}/web.py") else None,
             "updateLog": log,
@@ -311,6 +351,7 @@ class Wall:
             "fit": cfg.get("fit") or [],
             "cameras": self.cameras(),
             "tv": self.timers(),
+            "clock": clock(),
             "status": self.status(),
         }
 
@@ -406,6 +447,13 @@ class Wall:
         if r.returncode != 0:
             raise Problem("The wall did not restart.")
 
+    def check_update(self):
+        """Look for a new release now, instead of waiting for the next automatic look."""
+        self.cache.pop("latest", None)
+        error = self.status()["checkError"]
+        if error:
+            raise Problem(error)
+
     def upgrade(self, rollback):
         """Run the updater on its own, because it restarts this web server."""
         os.makedirs(STATE, mode=0o700, exist_ok=True)
@@ -417,6 +465,15 @@ class Wall:
              *(["rollback"] if rollback else [])], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             raise Problem("An upgrade is already running, or it could not be started.")
+
+
+def clock():
+    """The clock the TV schedule runs on, which need not be the browser's."""
+    time.tzset()  # the zone may have been changed since this server started
+    now = time.localtime()
+    path = os.path.realpath("/etc/localtime")
+    zone = path.split("zoneinfo/", 1)[1] if "zoneinfo/" in path else now.tm_zone
+    return {"zone": zone, "short": now.tm_zone, "offset": now.tm_gmtoff // 60, "epoch": int(time.time())}
 
 
 def browser_name(agent):
@@ -497,6 +554,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles"), body.get("fit", [])),
                 "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", "")),
                 "/api/restart": self.wall.restart,
+                "/api/check-update": self.wall.check_update,
                 "/api/upgrade": lambda: self.wall.upgrade(False),
                 "/api/rollback": lambda: self.wall.upgrade(True),
             }
