@@ -3,8 +3,7 @@
 A camera wall for Raspberry Pi, with UniFi Protect discovery: one `mpv` window per camera, placed
 in a grid on the TV, restarted when a stream drops, with the TV switched off and on over HDMI-CEC.
 
-**Status: early.** These are working scripts, not yet an app. There is no web setup page, installer
-or start at boot.
+**Status: early.** It starts at boot and can be upgraded and rolled back. There is no web setup page yet.
 
 ## What has been tested
 
@@ -30,11 +29,7 @@ sudo apt update
 ```
 
 ```bash
-sudo apt install -y git mpv labwc wlr-randr v4l-utils
-```
-
-```bash
-git clone https://github.com/konetzed/pi-view ~/pi-view
+sudo apt install -y mpv labwc wlr-randr v4l-utils
 ```
 
 Log in automatically on the console:
@@ -54,7 +49,13 @@ if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
 fi
 ```
 
-Then reboot.
+Then reboot, and install the newest release:
+
+```bash
+curl -fsSLo /tmp/update.py https://raw.githubusercontent.com/konetzed/pi-view/main/update.py && python3 -I /tmp/update.py
+```
+
+This puts the code in `~/pi-view`, and sets up the service that starts the wall at boot and the TV timers.
 
 ### Settings
 
@@ -75,41 +76,54 @@ Create an Integration API key in Protect and store it without it showing on scre
 python3 -I ~/pi-view/discover.py
 ```
 
-Discovery only reads from Protect, and it finds streams that are already enabled there.
-
-### Start the wall
-
-Over SSH, after each boot:
+Discovery only reads from Protect, and it finds streams that are already enabled there. Then start the wall:
 
 ```bash
-LABWC_PID=$(pgrep -x labwc) python3 -I ~/pi-view/tiles.py config && LABWC_PID=$(pgrep -x labwc) labwc --reconfigure
+systemctl --user restart pi-view
 ```
 
+## Running it
+
+| To | Run |
+|---|---|
+| restart the wall after changing settings | `systemctl --user restart pi-view` |
+| stop it | `systemctl --user stop pi-view` |
+| count playing tiles | `python3 -I ~/pi-view/tiles.py health` |
+| see each tile | `python3 -I ~/pi-view/tiles.py stats` |
+| see dropped streams | `cat ~/.local/state/pi-view/drops.log` |
+
+Each tile uses the encrypted stream and zero-copy decoding. To give a tile the Medium stream, put
+`{"6": "rtsps+zc+med"}` in `~/.local/state/pi-view/variants.json` and restart.
+
+## Upgrading
+
 ```bash
-python3 -I ~/pi-view/tiles.py start low v4l2m2m-copy
+python3 -I ~/pi-view/update.py
 ```
 
+This installs the newest release and restarts the wall. If fewer tiles play than before, it puts the old
+version back. To go back yourself:
+
 ```bash
-setsid nohup python3 -I ~/pi-view/tiles.py watch low v4l2m2m-copy >/dev/null 2>&1 </dev/null &
+python3 -I ~/pi-view/update.py rollback
 ```
 
-Each tile uses the encrypted stream and zero-copy decoding, which replaces the `v4l2m2m-copy`
-argument. To give a tile the Medium stream, put `{"6": "rtsps+zc+med"}` in
-`~/.local/state/pi-view/variants.json`.
+Settings, the API key and your timer times are kept. Upgrades never change `config.txt`, `~/.profile` or
+installed packages; release notes will say if one needs it.
 
-`tiles.py stats` shows what each tile is doing and `tiles.py stop` stops the wall. Dropped streams
-are listed in `~/.local/state/pi-view/drops.log`.
+## TV on and off
 
-### TV on and off
+The TV goes off at 22:00 and on at 08:00. To change that, edit `OnCalendar` in the `pi-view-tv-*.timer`
+files in `~/.config/systemd/user/`, then run `systemctl --user daemon-reload`. A reboot while the TV is
+meant to be off may wake it.
 
-Edit the times in the `.timer` files (the defaults are off at 22:00 and on at 08:00), then:
+## Making a release
+
+Change `VERSION`, commit, then push a matching tag such as `v0.2.0`. GitHub runs the tests and publishes
+the release. Features get a new minor number, fixes a new last number.
 
 ```bash
-mkdir -p ~/.config/systemd/user && cp ~/pi-view/systemd/* ~/.config/systemd/user/
-```
-
-```bash
-systemctl --user daemon-reload && systemctl --user enable --now pi-view-tv-off.timer pi-view-tv-on.timer
+python3 -m unittest discover -s tests
 ```
 
 ## Keep these private

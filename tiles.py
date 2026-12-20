@@ -3,6 +3,8 @@
 # Copyright (C) 2026 Edward Konetzko (konetzed)
 """pi-view: a camera wall made of one mpv window per tile, under labwc.
 
+  tiles.py run                         what the pi-view service does: place, start and supervise the tiles
+  tiles.py health                      how many tiles are playing
   tiles.py config                      write ~/.config/labwc/rc.xml (positions, no title bars)
   tiles.py start <medium|low> <hwdec>  start one mpv per camera (hwdec: no | v4l2m2m-copy | auto-copy)
   tiles.py stats [seconds]             CPU, temperature, throttling, decoder and dropped frames
@@ -11,17 +13,20 @@
 Settings come from ~/.config/pi-view/config.json, stream URLs from streams.json beside it
 (mode 600). The URLs are never printed.
 """
+import contextlib
+import fcntl
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 HOME = os.path.expanduser("~")
 UID = os.getuid()
-RT = f"/run/user/{UID}"
+RT = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}"
 CONF = f"{HOME}/.config/pi-view"
 STREAMS = f"{CONF}/streams.json"
 DIR = f"{HOME}/.local/state/pi-view"
@@ -79,17 +84,30 @@ def config():
     os.makedirs(d, exist_ok=True)
     path = f"{d}/rc.xml"
     if os.path.exists(path):
+        with open(path) as f:
+            if f.read() == xml:
+                return False  # already in place
         os.replace(path, path + ".bak")
     with open(path, "w") as f:
         f.write(xml)
     print("wrote", path)
+    return True
 
 
-def wayland_display():
+def wayland_socket():
     for n in sorted(os.listdir(RT)):
         if n.startswith("wayland-") and not n.endswith(".lock"):
             return n
-    sys.exit("no Wayland socket in %s: is labwc running on the console?" % RT)
+    return None
+
+
+def wayland_display():
+    return wayland_socket() or sys.exit("no Wayland socket in %s: is labwc running on the console?" % RT)
+
+
+def labwc_pid():
+    r = subprocess.run(["pgrep", "-x", "-u", str(UID), "labwc"], capture_output=True, text=True)
+    return int(r.stdout.split()[0]) if r.stdout.strip() else None
 
 
 def launch(i, quality, hwdec, env, by_name):
@@ -272,10 +290,11 @@ def rss_mb(pids):
     return kb // 1024
 
 
-def sample(interval):
+def sample(interval, record_pid=True):
     """Append one line every `interval` seconds: live tiles, average CPU, memory, temperature, throttling."""
-    with open(SAMPLE_PID, "w") as f:
-        f.write(str(os.getpid()))
+    if record_pid:
+        with open(SAMPLE_PID, "w") as f:
+            f.write(str(os.getpid()))
     t0, i0 = cpu_sample()
     while True:
         time.sleep(interval)
@@ -318,8 +337,61 @@ def stop():
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-    os.remove(PIDS)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(PIDS)
     print("stopped", len(pids), "players")
+
+
+def only_one():
+    """Hold a lock for as long as this process supervises, so two walls cannot run at once."""
+    lock = open(f"{DIR}/lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("the wall is already running (systemctl --user stop pi-view)")
+    return lock
+
+
+def run():
+    """The service: wait for the compositor, place the tiles, start them and supervise them."""
+    deadline = time.time() + 300
+    while not (labwc_pid() and wayland_socket()):
+        if time.time() > deadline:
+            sys.exit("labwc did not appear")  # systemd tries again
+        time.sleep(1)
+    for path in (PIDS, WATCH_PID, SAMPLE_PID):  # left over from before a reboot
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    if config():
+        os.kill(labwc_pid(), signal.SIGHUP)  # have labwc read the new tile positions
+        time.sleep(1)
+
+    def quit_wall(*_):
+        with contextlib.suppress(FileNotFoundError):
+            for pid in map(int, open(PIDS).read().split()):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGTERM)
+        for path in (PIDS, WATCH_PID):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, quit_wall)
+    start("low", "v4l2m2m-copy")  # the default variant replaces the decoder named here
+    threading.Thread(target=sample, args=(300, False), daemon=True).start()
+    watch("low", "v4l2m2m-copy")
+
+
+def health():
+    """Print how many tiles have a live player whose stream is advancing."""
+    try:
+        pids = [int(x) for x in open(PIDS).read().split()]
+    except FileNotFoundError:
+        pids = []
+    before = {i: ipc_get(i, "time-pos") for i, pid in enumerate(pids, 1) if alive(pid)}
+    time.sleep(3)
+    playing = sum(1 for i, pos in before.items() if pos is not None and ipc_get(i, "time-pos") not in (None, pos))
+    print(f"playing {playing} of {len(ORDER)}")
 
 
 def ipc_get(i, prop):
@@ -390,13 +462,20 @@ def stats(seconds):
 
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-if cmd == "config":
+if cmd == "run":
+    held = only_one()
+    run()
+elif cmd == "health":
+    health()
+elif cmd == "config":
     config()
 elif cmd == "start":
+    only_one().close()
     start(sys.argv[2], sys.argv[3])
 elif cmd == "restart":
     restart(int(sys.argv[2]), sys.argv[3], sys.argv[4])
 elif cmd == "watch":
+    held = only_one()
     watch(sys.argv[2], sys.argv[3])
 elif cmd == "sample":
     sample(int(sys.argv[2]) if len(sys.argv) > 2 else 300)

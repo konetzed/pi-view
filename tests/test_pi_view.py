@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The service, the updater and rollback, with stand-ins for mpv, labwc and systemctl."""
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import textwrap
+import time
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+FAKE_MPV = """
+import json, socket, sys, time
+path = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--input-ipc-server="))
+import os
+if os.path.exists(path):
+    os.remove(path)
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen()
+while True:
+    client, _ = server.accept()
+    client.recv(4096)
+    client.sendall((json.dumps({"data": time.monotonic(), "error": "success", "request_id": 7}) + "\\n").encode())
+    client.close()
+"""
+
+# Only what update.py asks of systemd: restart starts "tiles.py run" from ~/pi-view.
+FAKE_SYSTEMCTL = """
+import os, signal, subprocess, sys, time
+home = os.environ["HOME"]
+pidfile = home + "/service.pid"
+args = [a for a in sys.argv[1:] if a != "--user"]
+def running():
+    try:
+        pid = int(open(pidfile).read())
+        return pid if open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z" else None
+    except (OSError, ValueError):
+        return None
+def stop():
+    pid = running()
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not running():
+                break
+            time.sleep(0.1)
+if args[0] == "stop":
+    stop()
+elif args[0] == "restart":
+    stop()
+    p = subprocess.Popen([sys.executable, "-I", home + "/pi-view/tiles.py", "run"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    open(pidfile, "w").write(str(p.pid))
+elif args[0] == "is-active":
+    time.sleep(0.5)
+    print("active" if running() else "failed")
+"""
+
+DRIVER = """
+import os, sys
+sys.path.insert(0, os.environ["REPO"])
+import update
+update.WAIT = 12
+update.download = lambda tag: open(os.environ["HOME"] + "/dl/" + tag + ".tar.gz", "rb").read()
+update.latest_tag = lambda: os.environ["LATEST"]
+update.main(sys.argv[1:])
+"""
+
+
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class PiView(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        for d in ("bin", "run", "dl", ".config/pi-view"):
+            os.makedirs(f"{self.home}/{d}")
+        open(f"{self.home}/run/wayland-0", "w").close()
+        self.labwc = subprocess.Popen(
+            [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGHUP, signal.SIG_IGN); time.sleep(600)"])
+        self.addCleanup(self.labwc.wait)
+        self.addCleanup(self.labwc.kill)
+        self.script("mpv", FAKE_MPV)
+        self.script("systemctl", FAKE_SYSTEMCTL)
+        self.script("pgrep", f"print({self.labwc.pid})")
+        self.env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", REPO=REPO,
+                        PATH=f"{self.home}/bin:{os.environ['PATH']}")
+        names = [f"cam {i}" for i in range(4)]
+        with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
+            json.dump({"grid": [2, 2], "cameras": names}, f)
+        with open(f"{self.home}/.config/pi-view/streams.json", "w") as f:
+            json.dump({"cameras": [{"name": n, "streams": {"low": "rtsp://192.0.2.1:7447/x"}} for n in names]}, f)
+        self.addCleanup(self.stop_service)
+
+    def script(self, name, body):
+        path = f"{self.home}/bin/{name}"
+        with open(path, "w") as f:
+            f.write(f"#!{sys.executable}\n" + textwrap.dedent(body))
+        os.chmod(path, 0o755)
+
+    def stop_service(self):
+        subprocess.run([f"{self.home}/bin/systemctl", "--user", "stop", "pi-view.service"], env=self.env)
+
+    def release(self, tag, broken=False):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as archive:
+            def add(name, data):
+                info = tarfile.TarInfo(f"pi-view-{tag[1:]}/{name}")
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+            add("VERSION", f"{tag[1:]}\n".encode())
+            for name in ("tiles.py", "discover.py", "tv.py", "update.py"):
+                with open(f"{REPO}/{name}", "rb") as f:
+                    add(name, b"raise SystemExit(1)\n" if broken and name == "tiles.py" else f.read())
+            for name in os.listdir(f"{REPO}/systemd"):
+                with open(f"{REPO}/systemd/{name}", "rb") as f:
+                    add(f"systemd/{name}", f.read())
+        with open(f"{self.home}/dl/{tag}.tar.gz", "wb") as f:
+            f.write(out.getvalue())
+
+    def update(self, *args, latest="v0.1.0"):
+        return subprocess.run([sys.executable, "-c", DRIVER, *args], env=dict(self.env, LATEST=latest),
+                              capture_output=True, text=True, timeout=120)
+
+    def tiles(self, *args):
+        return subprocess.run([sys.executable, "-I", f"{REPO}/tiles.py", *args], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_service_runs_and_stops_cleanly(self):
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env,
+                                   stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        self.assertIn("playing 4 of 4", self.tiles("health").stdout)
+        self.assertIn("already running", self.tiles("start", "low", "no").stderr)
+        with open(f"{self.home}/.local/state/pi-view/tiles.pids") as f:
+            pids = f.read().split()
+        service.send_signal(signal.SIGTERM)
+        self.assertEqual(service.wait(10), 0)
+        time.sleep(1)
+        for pid in pids:
+            self.assertFalse(alive(pid), f"player {pid} is still running")
+
+    def test_install_upgrade_rollback_and_bad_release(self):
+        for tag in ("v0.1.0", "v0.1.1"):
+            self.release(tag)
+        self.release("v0.2.0", broken=True)
+        shutil.copytree(REPO, f"{self.home}/pi-view", ignore=shutil.ignore_patterns(".git", "VERSION"))
+
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("v0.1.0 is running, 4 tiles playing", r.stdout)
+        timer = f"{self.home}/.config/systemd/user/pi-view-tv-off.timer"
+        with open(timer, "a") as f:
+            f.write("# my own time\n")
+
+        r = self.update(latest="v0.1.1")
+        self.assertIn("v0.1.1 is running", r.stdout, r.stderr)
+        with open(timer) as f:
+            self.assertIn("# my own time", f.read())
+        self.assertIn("already on v0.1.1", self.update(latest="v0.1.1").stdout)
+
+        r = self.update("rollback")
+        self.assertIn("v0.1.0 is running", r.stdout, r.stderr)
+
+        r = self.update(latest="v0.2.0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("putting v0.1.0 back", r.stdout)
+        self.assertEqual(self.update("version").stdout.strip(), "v0.1.0")
+        self.assertIn("playing 4 of 4", self.tiles("health").stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
