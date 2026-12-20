@@ -48,11 +48,21 @@ computer, type the code, then:
 
 1. **Connect your cameras:** enter your UniFi Protect address and an Integration API key (create one in
    Protect).
-2. **Lay out the wall:** pick 1, 4, 6, 9 or 16 cameras and choose which goes where.
+2. **Lay out the wall:** pick 1, 4, 6, 9 or 16 cameras and choose which goes where. A camera that is not
+   16:9, such as a 4:3 doorbell, gets a choice: **Fill** crops it to cover the tile, **Fit** shows the whole
+   picture with bars.
 3. **TV schedule:** set when the TV goes off and on.
 
 The same page shows how many tiles are playing, and can restart, upgrade and roll back. To pair another
 browser later, use "Show code on TV".
+
+Over SSH you can pair without seeing the TV, and manage the paired browsers:
+
+| To | Run |
+|---|---|
+| get a one-time pairing code | `python3 -I ~/pi-view/web.py code` |
+| list the paired browsers | `python3 -I ~/pi-view/web.py pairings` |
+| remove one, or all | `python3 -I ~/pi-view/web.py unpair ID` or `unpair all` |
 
 The page is for your home network. It speaks plain HTTP, so the API key is not encrypted on its way to
 the Pi; do not expose port 8080 to the internet. If your computer is on a different subnet from the Pi,

@@ -19,6 +19,8 @@ FAKE_MPV = """
 import json, socket, sys, time
 path = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--input-ipc-server="))
 import os
+with open(os.environ["HOME"] + "/mpv.args", "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
 if os.path.exists(path):
     os.remove(path)
 server = socket.socket(socket.AF_UNIX)
@@ -232,6 +234,47 @@ class PiView(unittest.TestCase):
         self.assertEqual(xml.count("MoveTo"), 3)
         self.assertIn('<action name="MoveTo" x="0" y="0"/>\n      <action name="ResizeTo" width="1280" height="720"/>', xml)
         self.assertIn('<action name="MoveTo" x="1280" y="360"/>\n      <action name="ResizeTo" width="640" height="360"/>', xml)
+
+    def test_a_camera_set_to_fit_is_not_cropped(self):
+        path = f"{self.home}/.config/pi-view/config.json"
+        with open(path) as f:
+            cfg = json.load(f)
+        with open(path, "w") as f:
+            json.dump({**cfg, "fit": ["cam 1"]}, f)
+        r = self.tiles("start", "low", "no")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.addCleanup(self.tiles, "stop")
+        time.sleep(1)
+        with open(f"{self.home}/mpv.args") as f:
+            lines = f.read().splitlines()
+        cropped = {line.split("--title=pi-view-")[1].split()[0]: "--panscan=1.0" in line for line in lines}
+        self.assertEqual(cropped, {"1": True, "2": False, "3": True, "4": True})
+
+    def test_picture_sizes_are_read_from_snapshots(self):
+        with open(f"{self.home}/.config/pi-view/api-key", "w") as f:
+            f.write("test-key\n")
+        with open(f"{self.home}/.config/pi-view/streams.json", "w") as f:
+            json.dump({"cameras": [{"id": "a", "name": "Door", "streams": {"low": "x"}},
+                                   {"id": "b", "name": "Gone", "streams": {}}]}, f)
+        driver = textwrap.dedent("""
+            import io, runpy, sys, time, urllib.request
+            time.sleep = lambda s: None
+            jpeg = bytes.fromhex("ffd8ffe000040000ffc0000b0804b00640030000")  # says 1600x1200
+            def fake(request, **kw):
+                assert request.full_url.endswith("/cameras/a/snapshot"), request.full_url
+                r = io.BytesIO(jpeg)
+                r.status = 200
+                return r
+            urllib.request.urlopen = fake
+            sys.argv = [sys.argv[1], "192.0.2.1", "--shapes"]
+            runpy.run_path(sys.argv[0], run_name="__main__")
+        """)
+        r = subprocess.run([sys.executable, "-c", driver, f"{REPO}/discover.py"], env=self.env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(f"{self.home}/.config/pi-view/streams.json") as f:
+            cameras = json.load(f)["cameras"]
+        self.assertEqual([c.get("size") for c in cameras], [[1600, 1200], None])
 
     def test_nothing_chosen_yet_is_not_a_failure(self):
         with open(f"{self.home}/.config/pi-view/config.json", "w") as f:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The web page's server: pairing from the code on the TV, setup, and what it refuses."""
+import hashlib
 import http.client
 import json
 import os
@@ -22,6 +23,8 @@ if open(conf + "/api-key").read().strip() != "good-test-key":
     sys.exit("camera list failed: HTTP 401")
 cameras = [{{"name": n, "streams": {{"low": "{STREAM}"}}}} for n in ("Front door", "Driveway", "<b>odd</b>")]
 cameras.append({{"name": "Unplugged", "streams": {{}}}})
+cameras[0]["size"] = [1600, 1200]
+cameras[1]["size"] = [1920, 1080]
 json.dump({{"cameras": cameras}}, open(conf + "/streams.json", "w"))
 """
 
@@ -47,6 +50,7 @@ class Web(unittest.TestCase):
             self.port = s.getsockname()[1]
         env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", PI_VIEW_PORT=str(self.port),
                    PATH=f"{self.home}/bin:{os.environ['PATH']}")
+        self.app, self.env = app, env
         self.server = subprocess.Popen([sys.executable, "-I", f"{app}/web.py"], env=env, start_new_session=True)
         self.addCleanup(self.stop)
         self.cookie = ""
@@ -113,6 +117,40 @@ class Web(unittest.TestCase):
         self.cookie = ""
         self.assertEqual(self.ask("/api/pair", {"code": code})[0], 400, "a code works once")
 
+    def shell(self, *args):
+        return subprocess.run([sys.executable, "-I", f"{self.app}/web.py", *args], env=self.env, capture_output=True,
+                              text=True, timeout=30)
+
+    def test_pairing_and_unpairing_from_the_command_line(self):
+        out = self.shell("code").stdout
+        code = out.split("Code: ")[1][:7]
+        self.assertIn(f"http://192.0.2.50:{self.port}", out)
+        self.assertEqual(self.ask("/api/pair", {"code": code}, {"User-Agent": "Mozilla/5.0 (iPhone) Safari/1"})[0], 200)
+        first, self.cookie = self.cookie, ""
+        self.assertEqual(self.ask("/api/pair", {"code": code})[0], 400, "a code works once")
+        self.pair()  # the one on the TV
+        listed = self.shell("pairings").stdout.splitlines()
+        self.assertEqual(len(listed), 3, listed)
+        iphone = next(line for line in listed if "Safari on iPhone" in line)
+        self.assertNotIn(first.split("=")[1], "\n".join(listed))
+
+        self.assertNotEqual(self.shell("unpair", "zzzz").returncode, 0)
+        self.assertIn("Removed 1 pairing.", self.shell("unpair", iphone.split()[0]).stdout)
+        self.assertTrue(json.loads(self.ask("/api/state")[1])["paired"])
+        second, self.cookie = self.cookie, first
+        self.assertEqual(json.loads(self.ask("/api/state")[1]), {"paired": False})
+        self.assertIn("Removed 1 pairing.", self.shell("unpair", "all").stdout)
+        self.cookie = second
+        self.assertEqual(json.loads(self.ask("/api/state")[1]), {"paired": False})
+
+    def test_a_browser_paired_under_0_3_0_stays_paired(self):
+        os.makedirs(f"{self.home}/.config/pi-view", exist_ok=True)
+        with open(f"{self.home}/.config/pi-view/sessions.json", "w") as f:
+            json.dump([hashlib.sha256(b"old-token").hexdigest()], f)
+        self.cookie = "pi_view=old-token"
+        self.assertTrue(json.loads(self.ask("/api/state")[1])["paired"])
+        self.assertIn("earlier", self.shell("pairings").stdout)
+
     def test_guessing_is_stopped(self):
         code = self.tv_code()
         wrong = f"{(int(code) + 1) % 10**6:06d}"
@@ -138,10 +176,13 @@ class Web(unittest.TestCase):
         self.assertEqual(self.ask("/api/layout", {"layout": "1", "tiles": ["Front door", "Driveway"]})[0], 400)
         self.assertEqual(self.ask("/api/layout", {"layout": "4", "tiles": ["", "", "", ""]})[0], 400)
         self.assertNotIn("restart pi-view.service", self.read("calls"))
-        self.assertEqual(self.ask("/api/layout", {"layout": "4", "tiles": ["Front door", "", "<b>odd</b>"]})[0], 200)
+        shapes = {c["name"]: c["shape"] for c in json.loads(self.ask("/api/state")[1])["cameras"]}
+        self.assertEqual((shapes["Front door"], shapes["Driveway"]), (1.333, None))
+        self.assertEqual(self.ask("/api/layout", {"layout": "4", "tiles": ["Front door", "", "<b>odd</b>"],
+                                                  "fit": ["Front door", "nobody"]})[0], 200)
         with open(f"{self.home}/.config/pi-view/config.json") as f:
             self.assertEqual(json.load(f), {"console": "192.0.2.1", "layout": "4",
-                                            "cameras": ["Front door", "", "<b>odd</b>"]})
+                                            "cameras": ["Front door", "", "<b>odd</b>"], "fit": ["Front door"]})
         self.assertIn("restart pi-view.service", self.read("calls"))
 
         status, text = self.ask("/api/state")

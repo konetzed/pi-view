@@ -5,6 +5,11 @@
 
 A browser is let in by typing the six-digit code that this program puts on the TV. The page is meant for your
 home network: it speaks plain HTTP. It never sends the API key or a stream address to a browser.
+
+  web.py                 serve the page (what the pi-view-web service does)
+  web.py code            print a one-time pairing code, for when you cannot see the TV
+  web.py pairings        list the paired browsers
+  web.py unpair ID|all   remove one of them, or all
 """
 import contextlib
 import hashlib
@@ -31,6 +36,7 @@ CONFIG = f"{CONF}/config.json"
 KEY = f"{CONF}/api-key"
 STREAMS = f"{CONF}/streams.json"
 SESSIONS = f"{CONF}/sessions.json"
+SHELL_CODE = f"{STATE}/pair-code"  # the one-time code from "web.py code"
 PORT = int(os.environ.get("PI_VIEW_PORT", "8080"))
 
 LAYOUT_TILES = {"1": 1, "4": 4, "6": 6, "9": 9, "16": 16}  # the shapes are in tiles.py and web/index.html
@@ -77,6 +83,22 @@ def configured():
     return bool(read_json(CONFIG, {}).get("cameras")) and os.path.exists(STREAMS)
 
 
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def sessions():
+    """The paired browsers: {token digest: what is known about it}."""
+    data = read_json(SESSIONS, {})
+    if isinstance(data, list):  # as 0.3.0 kept them
+        data = dict.fromkeys(data, {})
+    return data if isinstance(data, dict) else {}
+
+
+def same(given, code):
+    return bool(code) and hmac.compare_digest(given.encode(), str(code).encode())
+
+
 class Pairing:
     """The code on the TV, and the browsers that have typed it."""
 
@@ -84,7 +106,6 @@ class Pairing:
         self.lock = threading.Lock()
         self.code, self.made, self.wrong, self.wait_until = "", 0.0, 0, 0.0
         self.show_until = 0.0
-        self.sessions = set(read_json(SESSIONS, []))
 
     def current(self):
         with self.lock:
@@ -95,31 +116,37 @@ class Pairing:
     def _new(self):
         self.code, self.made, self.wrong = f"{secrets.randbelow(10**6):06d}", time.time(), 0
 
-    @staticmethod
-    def _digest(token):
-        return hashlib.sha256(token.encode()).hexdigest()
-
-    def pair(self, code):
-        """Return a new session token if the code is right."""
+    def pair(self, code, who=None):
+        """Return a new session token if the code is right: the one on the TV, or one from the command line."""
         right = self.current()
+        given = str(code).replace(" ", "")
         with self.lock:
             if time.time() < self.wait_until:
                 raise Problem("Too many wrong codes. Wait half a minute and use the new code on the TV.")
-            if not hmac.compare_digest(str(code).replace(" ", "").encode(), right.encode()):
+            shell = read_json(SHELL_CODE, {})
+            from_shell = shell.get("until", 0) > time.time() and same(given, shell.get("code"))
+            if not from_shell and not same(given, right):
                 self.wrong += 1
                 if self.wrong >= TRIES:
                     self._new()
                     self.wait_until = time.time() + 30
-                raise Problem("That is not the code on the TV.")
+                    with contextlib.suppress(OSError):
+                        os.remove(SHELL_CODE)
+                raise Problem("That is not the code.")
             token = secrets.token_urlsafe(32)
-            self.sessions.add(self._digest(token))
-            write_private(SESSIONS, json.dumps(sorted(self.sessions)))
-            self._new()  # each code lets one browser in
-            self.show_until = 0
+            known = sessions()
+            known[digest(token)] = {"paired": int(time.time()), **(who or {})}
+            write_private(SESSIONS, json.dumps(known, indent=1))
+            if from_shell:  # each code lets one browser in
+                with contextlib.suppress(OSError):
+                    os.remove(SHELL_CODE)
+            else:
+                self._new()
+                self.show_until = 0
             return token
 
     def known(self, token):
-        return bool(token) and self._digest(token) in self.sessions
+        return bool(token) and digest(token) in sessions()  # read each time, so "unpair" works at once
 
 
 class TvScreen:
@@ -171,6 +198,15 @@ class TvScreen:
             time.sleep(2)
 
 
+def learn_shapes():
+    """After an upgrade, find the picture sizes of cameras that were looked up before they were recorded."""
+    time.sleep(3)
+    cameras = read_json(STREAMS, {}).get("cameras", [])
+    if os.path.exists(KEY) and any(c.get("streams") and not c.get("size") for c in cameras):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([sys.executable, "-I", f"{HERE}/discover.py", "--shapes"], capture_output=True, timeout=300)
+
+
 def updater():
     spec = importlib.util.spec_from_file_location("pi_view_update", f"{HERE}/update.py")
     module = importlib.util.module_from_spec(spec)
@@ -197,7 +233,12 @@ class Wall:
     def cameras(self):
         out = []
         for c in read_json(STREAMS, {}).get("cameras", []):
-            out.append({"name": c.get("name", "").strip(), "usable": bool(c.get("streams"))})
+            shape = None  # width over height, only when it differs from the tiles' 16:9
+            with contextlib.suppress(KeyError, TypeError, ValueError, ZeroDivisionError):
+                w, h = c["size"]
+                if abs(w / h - 16 / 9) > 0.02:
+                    shape = round(w / h, 3)
+            out.append({"name": c.get("name", "").strip(), "usable": bool(c.get("streams")), "shape": shape})
         return out
 
     def timers(self):
@@ -249,7 +290,7 @@ class Wall:
             "drops": drops,
             "tvOff": os.path.exists(f"{STATE}/tv-off"),
             "version": up.version_of(HERE),
-            "latest": self.cached("latest", 3600, newest),
+            "latest": self.cached("latest", 300, newest),
             # an earlier version without this page cannot be chosen from it
             "previous": up.version_of(previous) if previous and os.path.exists(f"{previous}/web.py") else None,
             "updateLog": log,
@@ -267,6 +308,7 @@ class Wall:
             "hasKey": os.path.exists(KEY),
             "layout": layout,
             "tiles": cfg.get("cameras") or [],
+            "fit": cfg.get("fit") or [],
             "cameras": self.cameras(),
             "tv": self.timers(),
             "status": self.status(),
@@ -308,7 +350,7 @@ class Wall:
         cfg["console"] = console
         write_private(CONFIG, json.dumps(cfg, indent=2))
 
-    def layout(self, layout, tiles):
+    def layout(self, layout, tiles, fit=()):
         layout = str(layout)
         if layout not in LAYOUT_TILES:
             raise Problem("Pick one of the layouts.")
@@ -322,7 +364,9 @@ class Wall:
         if not any(tiles):
             raise Problem("Choose at least one camera.")
         cfg = read_json(CONFIG, {})
-        cfg.update(layout=layout, cameras=tiles)
+        if not isinstance(fit, (list, tuple)):
+            raise Problem("That does not fit the layout.")
+        cfg.update(layout=layout, cameras=tiles, fit=sorted({str(n) for n in fit} & usable))
         cfg.pop("grid", None)
         write_private(CONFIG, json.dumps(cfg, indent=2))
         with contextlib.suppress(OSError):  # per-tile overrides belong to the old arrangement
@@ -373,6 +417,16 @@ class Wall:
              *(["rollback"] if rollback else [])], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             raise Problem("An upgrade is already running, or it could not be started.")
+
+
+def browser_name(agent):
+    """Something a person can recognise, from the User-Agent header."""
+    browser = next((name for mark, name in (("Edg", "Edge"), ("Firefox", "Firefox"), ("Chrome", "Chrome"),
+                                            ("Safari", "Safari")) if mark in agent), "other")
+    system = next((name for mark, name in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"),
+                                           ("Windows", "Windows"), ("Mac OS", "Mac"), ("Linux", "Linux"))
+                   if mark in agent), "")
+    return f"{browser} on {system}" if system else browser
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -433,13 +487,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.pairing.show_until = time.time() + SHOW_FOR
                 return self.reply(200, {})
             if self.path == "/api/pair":
-                token = self.pairing.pair(body.get("code", ""))
+                who = {"from": self.client_address[0], "browser": browser_name(self.headers.get("User-Agent", ""))}
+                token = self.pairing.pair(body.get("code", ""), who)
                 return self.reply(200, {}, cookie=f"pi_view={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
             if not self.paired():
                 return self.reply(401, {"error": "Pair this browser first."})
             actions = {
                 "/api/connect": lambda: self.wall.connect(body.get("console", ""), body.get("key", "")),
-                "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles")),
+                "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles"), body.get("fit", [])),
                 "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", "")),
                 "/api/restart": self.wall.restart,
                 "/api/upgrade": lambda: self.wall.upgrade(False),
@@ -461,12 +516,45 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {"error": "Something went wrong on the Pi."})
 
 
+def command(args):
+    """The command line: for someone already logged in to the Pi, who could read all of this anyway."""
+    if args == ["code"]:
+        code = f"{secrets.randbelow(10**6):06d}"
+        write_private(SHELL_CODE, json.dumps({"code": code, "until": time.time() + CODE_LIFE}))
+        ips, name = addresses()
+        print(f"Code: {code[:3]} {code[3:]}   (works once, within {CODE_LIFE // 60} minutes)")
+        print(f"Open: {'  or  '.join([*ips, name])}")
+    elif args == ["pairings"]:
+        known = sessions()
+        if not known:
+            return print("No browsers are paired.")
+        print(f"{'ID':<10}{'Paired':<18}{'From':<17}Browser")
+        for key, about in sorted(known.items(), key=lambda item: item[1].get("paired", 0)):
+            when = time.strftime("%F %H:%M", time.localtime(about["paired"])) if "paired" in about else "earlier"
+            print(f"{key[:8]:<10}{when:<18}{about.get('from', '?'):<17}{about.get('browser', '?')}")
+    elif len(args) == 2 and args[0] == "unpair":
+        known = sessions()
+        drop = list(known) if args[1] == "all" else [k for k in known if len(args[1]) >= 4 and k.startswith(args[1])]
+        if args[1] != "all" and len(drop) != 1:
+            sys.exit(f"No single pairing has the ID {args[1]}: see web.py pairings")
+        write_private(SESSIONS, json.dumps({k: v for k, v in known.items() if k not in drop}, indent=1))
+        if args[1] == "all":
+            with contextlib.suppress(OSError):
+                os.remove(SHELL_CODE)
+        print(f"Removed {len(drop)} pairing{'' if len(drop) == 1 else 's'}.")
+    else:
+        sys.exit(__doc__)
+
+
 def main():
+    if sys.argv[1:]:
+        return command(sys.argv[1:])
     Handler.pairing = Pairing()
     Handler.wall = Wall()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     screen = TvScreen(Handler.pairing)
     threading.Thread(target=screen.run, daemon=True).start()
+    threading.Thread(target=learn_shapes, daemon=True).start()
     server.serve_forever()
 
 

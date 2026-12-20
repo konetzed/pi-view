@@ -6,8 +6,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-view</title>
 <style>
-:root{color-scheme:light dark;--bg:#f4f4f2;--card:#fff;--line:#0002;--text:#191919;--soft:#666;--tile:#e9e9e6;--on:#185fa5;--onbg:#e6f1fb;--bad:#a32d2d;--good:#3b6d11}
-@media (prefers-color-scheme:dark){:root{--bg:#161616;--card:#222;--line:#fff2;--text:#eee;--soft:#aaa;--tile:#333;--on:#85b7eb;--onbg:#0c447c;--bad:#f09595;--good:#97c459}}
+:root{color-scheme:light dark;--bg:#f4f4f2;--card:#fff;--line:#0002;--text:#191919;--soft:#666;--tile:#e9e9e6;--on:#185fa5;--onbg:#e6f1fb;--bad:#a32d2d;--good:#3b6d11;--warn:#633806;--warnbg:#faeeda}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--card:#222;--line:#fff2;--text:#eee;--soft:#aaa;--tile:#333;--on:#85b7eb;--onbg:#0c447c;--bad:#f09595;--good:#97c459;--warn:#fac775;--warnbg:#412402}}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
 main{max-width:720px;margin:0 auto;padding:16px}
 h1{font-size:20px;font-weight:500}
@@ -28,7 +28,11 @@ button:disabled{opacity:.5;cursor:default}
 .err{color:var(--bad);font-size:14px}
 .ok{color:var(--good);font-size:14px}
 #wall{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:repeat(12,minmax(0,1fr));gap:3px;aspect-ratio:16/9;margin-top:10px}
-#wall div{background:var(--tile);border-radius:6px;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;padding:2px}
+#wall>div{background:var(--tile);border-radius:6px;display:flex;flex-direction:column;gap:4px;align-items:center;justify-content:center;min-width:0;min-height:0;padding:2px;overflow:hidden;container-type:size}
+.shape{font-size:11px;line-height:1.3;text-align:center;color:var(--warn);background:var(--warnbg);border-radius:6px;padding:2px 6px}
+.choice{display:flex;gap:4px}
+.choice button{font-size:11px;line-height:1.2;padding:2px 10px}
+@container (max-height:100px){.shape{display:none}}
 #wall select{width:100%;font-size:12px;padding:2px}
 </style>
 </head>
@@ -43,6 +47,7 @@ button:disabled{opacity:.5;cursor:default}
 <label for="code">Code shown on the TV</label>
 <div class="row"><input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7"><button id="pair" class="go">Pair</button><button id="show">Show code on TV</button></div>
 <p id="pairmsg" class="err"></p>
+<p class="note">Cannot see the TV? Log in to the Pi over SSH and run <code>python3 -I ~/pi-view/web.py code</code></p>
 </section>
 </div>
 
@@ -71,6 +76,7 @@ button:disabled{opacity:.5;cursor:default}
 <section>
 <div class="row" id="presets" style="margin-top:0"></div>
 <div id="wall"></div>
+<p class="note" id="shapehelp" hidden></p>
 <div class="row"><button id="save" class="go">Save and start the wall</button><span id="savemsg"></span></div>
 <p class="note">Large tiles use the camera's Medium stream and small ones Low. 16 is the most a Pi 4 has played. 4K is never used.</p>
 </section>
@@ -89,7 +95,7 @@ button:disabled{opacity:.5;cursor:default}
 const $ = id => document.getElementById(id);
 const grid = n => [...Array(n * n)].map((_, i) => [(i % n) * 12 / n, Math.floor(i / n) * 12 / n, 12 / n, 12 / n]);
 const LAYOUTS = {"1": grid(1), "4": grid(2), "6": [[0,0,8,8],[8,0,4,4],[8,4,4,4],[0,8,4,4],[4,8,4,4],[8,8,4,4]], "9": grid(3), "16": grid(4)};
-let cameras = [], layout = "9", tiles = [], loaded = false, wallTouched = false;
+let cameras = [], layout = "9", tiles = [], fit = new Set(), loaded = false, wallTouched = false, running = "";
 
 async function call(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
@@ -107,6 +113,30 @@ async function act(button, msg, busy, done, work) {
   finally { button.disabled = false; }
 }
 
+// What happens to a camera whose picture is not the tiles' 16:9.
+function shapeText(shape, fitted) {
+  const tile = 16 / 9, lost = Math.round((1 - Math.min(shape, tile) / Math.max(shape, tile)) * 100);
+  const name = Math.abs(shape - 4 / 3) < 0.02 ? "4:3" : `${shape.toFixed(2)}:1`;
+  return fitted ? `${name} camera, bars ${shape < tile ? "at the sides" : "above and below"}` : `${name} camera, ${lost}% cropped`;
+}
+
+function addChoice(cell, camera) {
+  const note = document.createElement("div"), row = document.createElement("div");
+  note.className = "shape";
+  note.textContent = shapeText(camera.shape, fit.has(camera.name));
+  row.className = "choice";
+  row.title = note.textContent;
+  [["Fill", false], ["Fit", true]].forEach(([label, fitted]) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.setAttribute("aria-pressed", fit.has(camera.name) === fitted);
+    b.setAttribute("aria-label", `${label} ${camera.name}`);
+    b.onclick = () => { if (fitted) fit.add(camera.name); else fit.delete(camera.name); wallTouched = true; drawWall(); };
+    row.appendChild(b);
+  });
+  cell.append(note, row);
+}
+
 function drawWall() {
   const names = cameras.filter(c => c.usable).map(c => c.name);
   $("wall").textContent = "";
@@ -118,10 +148,15 @@ function drawWall() {
     pick.add(new Option("Empty", ""));
     names.forEach(n => pick.add(new Option(n, n)));
     pick.value = names.includes(tiles[i]) ? tiles[i] : "";
-    pick.onchange = () => { tiles[i] = pick.value; wallTouched = true; };
+    pick.onchange = () => { tiles[i] = pick.value; wallTouched = true; drawWall(); };
     cell.appendChild(pick);
+    const camera = cameras.find(c => c.name === pick.value);
+    if (camera && camera.shape) addChoice(cell, camera);
     $("wall").appendChild(cell);
   });
+  const odd = cameras.filter(c => c.shape && tiles.slice(0, LAYOUTS[layout].length).includes(c.name));
+  $("shapehelp").hidden = !odd.length;
+  $("shapehelp").textContent = odd.map(c => `${c.name}: ${shapeText(c.shape, fit.has(c.name))}.`).join(" ") + " Fill crops to cover the tile; Fit shows the whole picture.";
   [...$("presets").children].forEach(b => b.setAttribute("aria-pressed", b.dataset.k === layout));
 }
 
@@ -151,6 +186,8 @@ function show(state) {
   $("pairing").hidden = state.paired;
   $("app").hidden = !state.paired;
   if (!state.paired) return;
+  if (running && state.status.version !== running) return location.reload();  // upgraded or rolled back: get its page
+  running = state.status.version;
   const s = state.status, changed = JSON.stringify(cameras) !== JSON.stringify(state.cameras);
   cameras = state.cameras;
   if (!loaded) {
@@ -161,6 +198,7 @@ function show(state) {
   }
   $("key").placeholder = state.hasKey ? "Saved. Leave empty to keep it." : "";
   if ((!loaded || changed) && !wallTouched) {
+    fit = new Set(state.fit);
     if (state.layout) { layout = state.layout; tiles = [...state.tiles]; } else suggest();
     drawWall();
   } else if (changed) drawWall();
@@ -190,7 +228,7 @@ $("connect").onclick = () => act($("connect"), "connectmsg", "Finding cameras. T
   $("key").value = "";
 });
 $("save").onclick = () => act($("save"), "savemsg", "Starting the wall.", "Saved.", async () => {
-  await call("/api/layout", {layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || "")});
+  await call("/api/layout", {layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || ""), fit: [...fit]});
   wallTouched = false;
 });
 $("savetv").onclick = () => act($("savetv"), "tvmsg", "Saving.", "Saved.", () => call("/api/tv", {enabled: $("tvon").checked, off: $("off").value, on: $("on").value}));

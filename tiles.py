@@ -171,7 +171,8 @@ def launch(i, quality, hwdec, env, by_name):
         "--no-terminal", "--no-audio", "--no-osc", "--no-input-default-bindings",
         "--profile=low-latency", "--cache=no", f"--demuxer-lavf-o=rtsp_transport={transport}",
         f"--hwdec={hwdec}", f"--geometry={RECTS[i][2]}x{RECTS[i][3]}", "--keepaspect=yes",
-        "--panscan=1.0",  # fill the tile, cropping 4:3 cameras
+        # fill the tile by cropping, unless this camera is set to show its whole picture
+        "--panscan=0.0" if ORDER[i] in CFG.get("fit", []) else "--panscan=1.0",
         f"--input-ipc-server={IPC}/t{i + 1}.sock",
         f"--log-file={LOGS}/t{i + 1}.log", "--msg-level=all=info,vd=v,vo=v",
         *extra,
@@ -200,7 +201,7 @@ def start(quality, hwdec):
         time.sleep(0.6)  # stagger so the console is not hit with nine setups at once
     with open(PIDS, "w") as f:
         f.write("\n".join(map(str, pids)))
-    print(f"started {len(pids)} players: quality={quality} hwdec={hwdec}")
+    print(f"started {len(pids)} players: quality={quality} hwdec={hwdec}", flush=True)
 
 
 def restart(n, quality, hwdec):

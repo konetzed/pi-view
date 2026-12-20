@@ -21,8 +21,10 @@ CONF = os.path.expanduser("~/.config/pi-view")
 KEY_FILE = f"{CONF}/api-key"
 OUT_FILE = f"{CONF}/streams.json"
 
-if len(sys.argv) > 1:
-    HOST = sys.argv[1]
+SHAPES_ONLY = "--shapes" in sys.argv  # only add missing picture sizes to the cameras already found
+ARGS = [a for a in sys.argv[1:] if a != "--shapes"]
+if ARGS:
+    HOST = ARGS[0]
 else:
     try:
         with open(f"{CONF}/config.json") as f:
@@ -41,8 +43,8 @@ CTX.check_hostname = False
 CTX.verify_mode = ssl.CERT_NONE
 
 
-def get(path):
-    """GET a JSON document, retrying on 429. Returns (status, parsed-or-None)."""
+def get(path, raw=False):
+    """GET a JSON document (or bytes), retrying on 429. Returns (status, content-or-None)."""
     delay = 5
     for attempt in range(5):
         req = urllib.request.Request(
@@ -50,7 +52,7 @@ def get(path):
         )
         try:
             with urllib.request.urlopen(req, context=CTX, timeout=15) as r:
-                return r.status, json.loads(r.read().decode())
+                return r.status, r.read() if raw else json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 429 and attempt < 4:
                 wait = int(e.headers.get("Retry-After", delay))
@@ -64,6 +66,38 @@ def get(path):
     return 429, None
 
 
+def jpeg_size(data):
+    """(width, height) from a JPEG's frame header, or None."""
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        if marker == 0xFF or 0xD0 <= marker <= 0xD9:
+            i += 1 if marker == 0xFF else 2
+        else:
+            i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    return None
+
+
+def size_of(camera_id):
+    """The shape of a camera's picture, from one snapshot that is not kept."""
+    time.sleep(PAUSE)
+    code, data = get(f"/cameras/{camera_id}/snapshot", raw=True)
+    size = jpeg_size(data) if code == 200 and isinstance(data, bytes) else None
+    return list(size) if size and all(size) else None
+
+
+def save(document):
+    fd = os.open(OUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # also when the file already existed with wider permissions
+    with os.fdopen(fd, "w") as f:
+        json.dump(document, f, indent=1)
+
+
 def plain_url(url):
     """rtsps://host:7441/token?enableSrtp -> rtsp://host:7447/token (the plain port)."""
     path = urlparse(url).path
@@ -75,6 +109,18 @@ def mask(url):
     tok = p.path.lstrip("/")
     return f"{p.scheme}://{p.hostname}:{p.port}/{tok[:4]}***"
 
+
+if SHAPES_ONLY:
+    with open(OUT_FILE) as f:
+        known = json.load(f)["cameras"]
+    sizes = {c["id"]: size_of(c["id"]) for c in known if c.get("streams") and not c.get("size")}
+    with open(OUT_FILE) as f:  # read again: the streams may have been looked up meanwhile
+        document = json.load(f)
+    for c in document["cameras"]:
+        if sizes.get(c["id"]):
+            c["size"] = sizes[c["id"]]
+    save(document)
+    sys.exit(0)
 
 status, cams = get("/cameras")
 if status != 200 or not isinstance(cams, list):
@@ -100,14 +146,14 @@ for c in cams:
                     qualities.append(q)
             pick = entry["streams"].get("medium") or entry["streams"].get("low")
             shown = mask(pick) if pick else ""
+            size = size_of(c["id"]) if qualities else None
+            if size:
+                entry["size"] = size
         else:
             qualities = [f"lookup failed (HTTP {code})"]
     result.append(entry)
     print(f"{name[:25]:<26} {state:<13} {','.join(qualities) or 'none':<18} {shown}")
 
-fd = os.open(OUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-os.fchmod(fd, 0o600)  # also when the file already existed with wider permissions
-with os.fdopen(fd, "w") as f:
-    json.dump({"host": HOST, "cameras": result}, f, indent=1)
+save({"host": HOST, "cameras": result})
 ok = sum(1 for e in result if e["streams"])
 print(f"\nwrote {OUT_FILE} (mode 600): {ok} cameras with at least one stream")
