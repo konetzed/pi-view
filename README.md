@@ -1,4 +1,4 @@
-# pi-view
+<h1><img src="web/icon.svg" alt="" width="40" height="40" align="absmiddle"> pi-view</h1>
 
 A camera wall for Raspberry Pi, with UniFi Protect discovery: one `mpv` window per camera, placed
 in a grid on the TV, restarted when a stream drops, with the TV switched off and on over HDMI-CEC.

@@ -638,6 +638,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             with open(f"{HERE}/web/index.html", "rb") as f:
                 return self.reply(200, f.read(), "text/html; charset=utf-8")
+        if self.path == "/icon.svg":  # the tab icon and the logo, which a browser asks for before it is paired
+            try:
+                with open(f"{HERE}/web/icon.svg", "rb") as f:
+                    return self.reply(200, f.read(), "image/svg+xml")
+            except OSError:
+                return self.reply(404, {"error": "not found"})
         if self.path == "/api/state":
             if not self.paired():
                 return self.reply(200, {"paired": False})

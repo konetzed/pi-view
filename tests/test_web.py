@@ -341,6 +341,17 @@ class Web(unittest.TestCase):
         with open(f"{self.home}/.config/pi-view/config.json") as f:
             return json.load(f)
 
+    def test_the_icon_is_served_before_pairing_and_the_title_links_to_the_project(self):
+        self.cookie = ""
+        status, data, _ = self.fetch("/icon.svg")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<svg", data)
+        page = self.fetch("/")[1].decode()
+        self.assertIn('rel="icon" href="/icon.svg"', page)
+        self.assertIn('<a href="https://github.com/konetzed/pi-view"', page)
+        os.remove(f"{self.app}/web/icon.svg")  # an earlier release has no icon: that is a 404, not a crash
+        self.assertEqual(self.fetch("/icon.svg")[0], 404)
+
     def test_saved_layouts_are_saved_switched_replaced_and_deleted(self):
         self.pair()
         self.assertEqual(self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})[0], 200)

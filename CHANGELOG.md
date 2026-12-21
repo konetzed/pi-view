@@ -2,6 +2,9 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.6
+- An icon (a camera lens on a TV) in the browser tab and beside the page title, and the title links to the project on GitHub
+
 ## 0.3.5
 - Debug bundle downloads take the file name from the list of saved bundles, which closes two code scanning alerts (it was not exploitable)
 

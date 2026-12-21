@@ -5,12 +5,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi-view</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
 <style>
 :root{color-scheme:light dark;--bg:#f4f4f2;--card:#fff;--line:#0002;--text:#191919;--soft:#666;--tile:#e9e9e6;--on:#185fa5;--onbg:#e6f1fb;--bad:#a32d2d;--good:#3b6d11;--warn:#633806;--warnbg:#faeeda}
 @media (prefers-color-scheme:dark){:root{--bg:#161616;--card:#222;--line:#fff2;--text:#eee;--soft:#aaa;--tile:#333;--on:#85b7eb;--onbg:#0c447c;--bad:#f09595;--good:#97c459;--warn:#fac775;--warnbg:#412402}}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
 main{max-width:720px;margin:0 auto;padding:16px}
 h1{font-size:20px;font-weight:500}
+h1 a{color:inherit;text-decoration:none;display:inline-flex;align-items:center;gap:8px}
+h1 a:hover,h1 a:focus-visible{text-decoration:underline}
 h2{font-size:14px;font-weight:400;color:var(--soft);margin:20px 0 6px}
 section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
 label{display:block;font-size:13px;color:var(--soft);margin-top:8px}
@@ -44,7 +47,7 @@ button:disabled{opacity:.5;cursor:default}
 </head>
 <body>
 <main>
-<h1>pi-view</h1>
+<h1><a href="https://github.com/konetzed/pi-view" target="_blank" rel="noopener" title="pi-view on GitHub"><img src="/icon.svg" alt="" width="32" height="32">pi-view</a></h1>
 <p id="lost" class="err" hidden>Cannot reach the Pi. Trying again.</p>
 
 <div id="pairing" hidden>

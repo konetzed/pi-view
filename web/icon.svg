@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="pi-view: a camera lens on a TV">
+<!-- SPDX-License-Identifier: AGPL-3.0-only  Copyright (C) 2026 Edward Konetzko (konetzed) -->
+<style>
+.tv{fill:none;stroke:#191919;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
+.ring{fill:none;stroke:#185fa5;stroke-width:4}
+.lens{fill:#185fa5}
+.dot{fill:#a32d2d}
+@media (prefers-color-scheme:dark){.tv{stroke:#eee}.ring{stroke:#85b7eb}.lens{fill:#85b7eb}.dot{fill:#f09595}}
+</style>
+<rect class="tv" x="8" y="14" width="84" height="58" rx="9"/>
+<path class="tv" d="M36 86h28M50 72v14"/>
+<circle class="ring" cx="50" cy="43" r="18"/>
+<circle class="lens" cx="50" cy="43" r="8"/>
+<circle class="dot" cx="78" cy="26" r="3"/>
+</svg>
