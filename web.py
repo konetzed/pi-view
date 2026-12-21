@@ -625,7 +625,8 @@ class Handler(BaseHTTPRequestHandler):
         if cookie:
             self.send_header("Set-Cookie", cookie)
         if attach:
-            self.send_header("Content-Disposition", f'attachment; filename="{attach}"')
+            safe = re.sub(r"[^A-Za-z0-9._-]", "", attach)  # no quote, space or line break can get into a header
+            self.send_header("Content-Disposition", f'attachment; filename="{safe}"')
         self.end_headers()
         self.wfile.write(data)
 
@@ -646,15 +647,17 @@ class Handler(BaseHTTPRequestHandler):
             if not self.paired():
                 return self.reply(401, {"error": "Pair this browser first."})
             d = debugger()
-            if m.group(1) not in d.bundles():
+            # the name that is used comes from the list of real bundles, never from the address itself
+            name = next((b for b in d.bundles() if b == m.group(1)), None)
+            if name is None:
                 return self.reply(404, {"error": "That bundle is gone."})
-            path = f"{d.REPORTS}/{m.group(1)}"
+            path = os.path.join(d.REPORTS, name)
             if m.group(2):  # the camera names left out of cameras.txt
                 data = d.without_names(path)
             else:
                 with open(path, "rb") as f:
                     data = f.read()
-            return self.reply(200, data, "application/zip", attach=m.group(1))
+            return self.reply(200, data, "application/zip", attach=name)
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
