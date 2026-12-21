@@ -5,6 +5,25 @@ in a grid on the TV, restarted when a stream drops, with the TV switched off and
 
 **Status: early.** It starts at boot, is set up from a web page, and can be upgraded and rolled back.
 
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/layout-dark.png">
+  <img src="docs/images/layout.png" alt="The setup page: saved layouts, the six-camera layout with a camera in each tile, and Fill or Fit for the 4:3 cameras" width="560">
+</picture>
+</p>
+
+<p align="center"><sub>The setup page, which you open from your phone or computer. The camera names here are made up.</sub></p>
+
+[What has been tested](#what-has-been-tested) ·
+[Setup](#setup) ·
+[Running it](#running-it) ·
+[The `pi-view` command](#the-pi-view-command) ·
+[Upgrading](#upgrading) ·
+[When the video decoder crashes](#when-the-video-decoder-crashes) ·
+[Debug bundles](#debug-bundles) ·
+[TV on and off](#tv-on-and-off) ·
+[License](#license)
+
 ## What has been tested
 
 On a Raspberry Pi 4 Model B (8 GB), Raspberry Pi OS Lite 64-bit (Trixie), one 1080p TV, H.264 streams
@@ -45,16 +64,34 @@ Reboot when it asks. Running it again is safe, and `bash /tmp/install.sh --dry-r
 ### Settings
 
 After the reboot the TV shows an address and a six-digit code. Open the address on your phone or
-computer, type the code, then:
+computer and type the code:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/pairing-dark.png">
+  <img src="docs/images/pairing.png" alt="The pairing screen: a box for the code shown on the TV, a Pair button, and Show code on TV" width="560">
+</picture>
+
+Then, on the page:
 
 1. **Connect your cameras:** enter your UniFi Protect address and an Integration API key (create one in
    Protect).
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="docs/images/connect-dark.png">
+     <img src="docs/images/connect.png" alt="Step 1: the UniFi Protect address and API key" width="520">
+   </picture>
+
 2. **Lay out the wall:** pick 1, 4, 6, 9 or 16 cameras and choose which goes where. A camera that is not
    16:9, such as a 4:3 doorbell, gets a choice: **Fill** crops it to cover the tile, **Fit** shows the whole
    picture with bars. To keep an arrangement, type a name and click **Save as layout**; it then appears under
    **Saved layouts**, and one click brings it back (the wall restarts). A layout remembers the shape, the camera in
-   each tile, and Fill or Fit. If a camera has since gone from Protect, its tile is left empty and the page says so. From a shell: `pi-view layouts` lists them and `pi-view layout NAME` switches.
+   each tile, and Fill or Fit. If a camera has since gone from Protect, its tile is left empty and the page says so. From a shell: `pi-view layouts` lists them and `pi-view layout NAME` switches. The picture at the top of this page shows this step.
 3. **TV schedule:** set when the TV goes off and on.
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="docs/images/tv-schedule-dark.png">
+     <img src="docs/images/tv-schedule.png" alt="Step 3: the TV schedule, with the option to stop the cameras while the TV is off" width="520">
+   </picture>
 
 **Backup and restore** (step 5 on the page) saves the layout, saved layouts, camera positions, Fill or Fit, TV times
 and other settings in one file, and puts them back on this Pi or a new one (run `install.sh` and pair a browser
@@ -62,9 +99,19 @@ first). The UniFi API key is left out unless you tick the box, because anyone wh
 read your cameras. The file holds camera names, and never paired browsers. From a shell: `pi-view backup [FILE]
 [--with-key]` and `pi-view restore FILE`.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/backup-dark.png">
+  <img src="docs/images/backup.png" alt="Step 5: back up this wall, and restore from a backup file" width="520">
+</picture>
+
 The same page shows how many tiles are playing, and can restart, check for updates, upgrade and roll back.
 After an upgrade it lists what changed (from `CHANGELOG.md`) and asks you to reload. To pair another
 browser later, use "Show code on TV".
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/status-dark.png">
+  <img src="docs/images/status.png" alt="The status box: tiles playing, temperature, drops today, version, and the update buttons" width="520">
+</picture>
 
 Over SSH you can pair without seeing the TV, and manage the paired browsers:
 
@@ -144,6 +191,11 @@ log is lost at a restart, so the bundle comes first). It does not restart while 
 on the page, within half an hour of a restart, or more than three times a day. If most cameras stall at once and
 the kernel shows nothing wrong, it saves a bundle and leaves the Pi alone, since that points at the network or the
 cameras. The page lists what happened under **Problems and debug**, and `pi-view problems` prints the same.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/problems-dark.png">
+  <img src="docs/images/problems.png" alt="Problems and debug: the automatic restart option, recent problems, and Create debug bundle" width="520">
+</picture>
 
 ## Debug bundles
 

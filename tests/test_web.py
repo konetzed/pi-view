@@ -297,6 +297,19 @@ class Web(unittest.TestCase):
         with open(f"{REPO}/CHANGELOG.md") as f:
             self.assertIn(f"\n## {version}\n- ", f.read())
 
+    def test_the_readme_pictures_exist_and_are_left_out_of_what_a_pi_downloads(self):
+        with open(f"{REPO}/README.md") as f:
+            readme = f.read()
+        pictures = set(__import__("re").findall(r'(?:src|srcset)="(docs/images/[^"]+)"', readme))
+        self.assertGreaterEqual(len(pictures), 8)
+        for path in pictures:
+            self.assertTrue(os.path.exists(f"{REPO}/{path}"), path)
+            self.assertLess(os.path.getsize(f"{REPO}/{path}"), 200000, path)  # the repository stays small
+        for light in [p for p in pictures if not p.endswith("-dark.png")]:
+            self.assertIn(light.replace(".png", "-dark.png"), pictures)  # every picture has a dark one
+        with open(f"{REPO}/.gitattributes") as f:
+            self.assertIn("docs/ export-ignore", f.read())  # the Pi's upgrade archive does not carry them
+
     def test_guessing_is_stopped(self):
         code = self.tv_code()
         wrong = f"{(int(code) + 1) % 10**6:06d}"
