@@ -2,6 +2,15 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.9
+- A full or read-only card no longer stops the Pi from restarting itself after a video decoder crash
+- Fixed a player's reply being thrown away when it arrived in pieces, which could look like a stalled tile
+- Debug bundles and notes name the right tile (and player log) when a tile has no camera
+- Restoring a backup of a wall set up by hand with a grid now restarts the wall
+- The players are asked together, so a few that do not answer no longer delay the others
+- The API key is no longer sent on if the console redirects the request elsewhere
+- A backup with no date or version no longer causes an error
+
 ## 0.3.8
 - When three or more cameras stall together, one line in the drop log says which, how many tiles still play, and whether the UniFi console answers the Pi
 

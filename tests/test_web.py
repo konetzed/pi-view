@@ -630,6 +630,73 @@ class Web(unittest.TestCase):
         with open(f"{self.home}/.config/pi-view/sessions.json") as f:
             self.assertTrue(json.load(f))  # the paired browser is still paired
 
+    def test_a_wall_set_by_hand_with_a_grid_is_restarted_by_a_restore(self):
+        self.set_up_wall()
+        path = f"{self.home}/.config/pi-view/config.json"
+        with open(path) as f:
+            cfg = json.load(f)
+        cfg.pop("layout")
+        cfg.update(grid=[2, 2], cameras=["Front door", "Driveway", "", ""])  # as config.example.json shows
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        backup = json.loads(self.fetch("/api/backup")[1])
+        self.assertEqual(backup["settings"]["grid"], [2, 2])
+        self.clear_calls()
+        done = json.loads(self.ask("/api/restore", {"backup": backup})[1])
+        self.assertTrue(done["restarted"], done)
+        self.assertIn("restart pi-view.service", self.read("calls"))
+        self.assertEqual(self.config()["grid"], [2, 2])  # kept as it was, not turned into a layout
+
+    def test_a_backup_with_no_date_or_version_is_still_a_backup(self):
+        self.set_up_wall()
+        backup = json.loads(self.fetch("/api/backup")[1])
+        del backup["made"], backup["version"]
+        status, body = self.ask("/api/restore-check", {"backup": backup})[:2]
+        self.assertEqual(status, 200, body)
+        shown = json.loads(body)
+        self.assertEqual((shown["made"], shown["version"]), ("", ""))
+
+    def test_the_console_cannot_send_the_api_key_elsewhere_with_a_redirect(self):
+        import http.server
+        import ssl
+        import threading
+        seen = []
+
+        class Elsewhere(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("X-API-Key"))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+
+        class Redirecting(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{other.server_port}/leak")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        console = http.server.HTTPServer(("127.0.0.1", 0), Redirecting)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1", "-days", "1",
+                        "-keyout", f"{self.home}/k.pem", "-out", f"{self.home}/c.pem"], capture_output=True, check=True)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(f"{self.home}/c.pem", f"{self.home}/k.pem")
+        console.socket = context.wrap_socket(console.socket, server_side=True)
+        for server in (other, console):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        r = subprocess.run([sys.executable, "-I", f"{REPO}/discover.py", f"127.0.0.1:{console.server_port}"],
+                           env=dict(self.env, PI_VIEW_KEY="test-key-for-redirect"), capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(seen, [], "the key went to the address the console redirected to")
+
     def test_a_backup_must_be_nothing_but_a_backup(self):
         self.set_up_wall()
         good = json.loads(self.fetch("/api/backup")[1])

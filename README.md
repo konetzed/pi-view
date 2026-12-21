@@ -125,7 +125,7 @@ The page is for your home network. It speaks plain HTTP, so the API key is not e
 the Pi; do not expose port 8080 to the internet. If your computer is on a different subnet from the Pi,
 use the IP address (not the `.local` name) and allow port 8080 in your firewall.
 
-UniFi Protect uses a self-signed certificate, and pi-view does not check it. The API key is therefore sent to
+UniFi Protect uses a self-signed certificate, and pi-view does not check it. It does not follow a redirect from the console, so the key goes only to the address you entered. The API key is therefore sent to
 whatever answers at the address you entered, and the camera streams are not checked either. That is fine on a
 network you trust; do not use pi-view across a network you do not.
 

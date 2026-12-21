@@ -43,8 +43,18 @@ while True:
     if os.path.exists(os.environ["HOME"] + "/closing"):  # a player that is shutting down closes without answering
         client.close()
         continue
+    if os.path.exists(os.environ["HOME"] + "/hang"):  # a player that takes the request and never answers
+        time.sleep(10)
+        client.close()
+        continue
     stuck = os.path.exists(os.environ["HOME"] + "/frozen") or os.path.exists(os.environ["HOME"] + "/frozen-" + os.path.basename(path))  # a player whose decoder has hung shows the same time for ever
-    client.sendall((json.dumps({"data": 1.0 if stuck else time.monotonic(), "error": "success", "request_id": 7}) + "\\n").encode())
+    reply = (json.dumps({"data": 1.0 if stuck else time.monotonic(), "error": "success", "request_id": 7}) + "\\n").encode()
+    if os.path.exists(os.environ["HOME"] + "/split"):  # the reply may arrive in pieces, cut anywhere
+        client.sendall(reply[:20])
+        time.sleep(0.3)
+        client.sendall(reply[20:])
+    else:
+        client.sendall(reply)
     client.close()
 """
 
@@ -418,7 +428,7 @@ with open("{self.home}/sudo.calls", "a") as f:
                 r = io.BytesIO(jpeg)
                 r.status = 200
                 return r
-            urllib.request.urlopen = fake
+            urllib.request.OpenerDirector.open = lambda self, request, data=None, timeout=None: fake(request)  # the console is reached through discover's own opener
             sys.argv = [sys.argv[1], "192.0.2.1", "--shapes"]
             runpy.run_path(sys.argv[0], run_name="__main__")
         """)
@@ -484,7 +494,7 @@ with open("{self.home}/sudo.calls", "a") as f:
                 r = io.BytesIO(json.dumps(body).encode())
                 r.status = 200
                 return r
-            urllib.request.urlopen = fake
+            urllib.request.OpenerDirector.open = lambda self, request, data=None, timeout=None: fake(request)  # the console is reached through discover's own opener
             sys.argv = [sys.argv[1], "192.0.2.1"]
             runpy.run_path(sys.argv[0], run_name="__main__")
         """)
@@ -596,6 +606,33 @@ with open("{self.home}/sudo.calls", "a") as f:
         lines = self.freeze_and_read_drops(["frozen-t1.sock", "frozen-t2.sock"], console_listening=True)
         self.assertEqual(len([x for x in lines if " STALLED " in x and ("tile 1 " in x or "tile 2 " in x)]) >= 2, True, lines)
         self.assertFalse([x for x in lines if " GROUP " in x], lines)
+
+    def test_a_player_whose_reply_arrives_in_pieces_still_counts_as_playing(self):
+        open(f"{self.home}/split", "w").close()
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env, stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        self.assertIn("playing 4 of 4", self.tiles("health").stdout)
+
+    def test_the_wall_asks_its_players_together_so_a_few_that_do_not_answer_cost_one_wait(self):
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=self.env, stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        open(f"{self.home}/hang", "w").close()  # every player now takes a request and never answers
+        started = time.monotonic()
+        self.assertIn("playing 0 of 4", self.tiles("health").stdout)
+        # asked one after another, two looks at four players that each cost two seconds would take 19 seconds
+        self.assertLess(time.monotonic() - started, 12)
+
+    def test_logs_and_notes_say_which_tile_a_player_is_on_when_a_tile_has_no_camera(self):
+        with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
+            json.dump({"grid": [2, 2], "cameras": ["", "cam 1", "", "cam 3"]}, f)
+        lines = self.freeze_and_read_drops(["frozen-t1.sock"], console_listening=True, wait=8)
+        stalled = [x for x in lines if " STALLED " in x]
+        self.assertTrue(stalled, lines)
+        self.assertIn(" tile 2 cam 1 STALLED", stalled[0])  # the first player is on the second tile
+        with open(f"{self.home}/.local/state/pi-view/tiles.map") as f:
+            self.assertEqual(json.load(f), [2, 4])
 
     def test_the_web_page_comes_and_goes_with_the_version(self):
         self.release("v0.1.0", web=False)

@@ -46,6 +46,16 @@ CTX.check_hostname = False
 CTX.verify_mode = ssl.CERT_NONE
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The API key travels in a header, and a redirect would carry it to wherever it points. The console answers
+    these calls itself; anything else is refused (and arrives as an HTTP 3xx error)."""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(urllib.request.HTTPSHandler(context=CTX), NoRedirect)
+
+
 def get(path, raw=False):
     """GET a JSON document (or bytes), retrying on 429. Returns (status, content-or-None)."""
     delay = 5
@@ -54,7 +64,7 @@ def get(path, raw=False):
             BASE + path, headers={"X-API-Key": KEY, "Accept": "application/json"}
         )
         try:
-            with urllib.request.urlopen(req, context=CTX, timeout=15) as r:
+            with OPENER.open(req, timeout=15) as r:
                 return r.status, r.read() if raw else json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 429 and attempt < 4:

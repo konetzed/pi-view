@@ -212,27 +212,55 @@ def kernel_lines():
     return []
 
 
+def ask_player(path, prop, timeout=3.0):
+    """One property of a player, asked through its control socket. Raises OSError if it does not answer in time (it was
+    not there, it closed without answering, or it never finished). The answer is read only once a whole line has
+    arrived, since a stream socket may hand it over in pieces, and lines that are not the answer are skipped."""
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(timeout)
+        s.connect(path)
+        s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 7}) + "\n").encode())
+        buf = b""
+        while len(buf) < 262144:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            s.settimeout(left)
+            chunk = s.recv(4096)
+            if not chunk:
+                raise OSError("closed without answering")
+            *lines, buf = (buf + chunk).split(b"\n")
+            for line in lines:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("request_id") == 7:
+                    return r.get("data") if r.get("error") == "success" else None
+    raise OSError("no answer")
+
+
+def players():
+    """[(player number, tile on the wall, camera name)] for the players that are running. A tile with no camera, or one
+    whose camera had no stream, has no player, so the numbers of the players and of the tiles can differ."""
+    data = read_json(f"{STATE}/tiles.map", None)
+    cams = [str(n) for n in (read_json(f"{CONF}/config.json", {}).get("cameras") or [])]
+    if isinstance(data, list) and all(isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= len(cams) for x in data):
+        positions = data  # written by the wall when it started its players
+    else:  # an older wall, or none yet: work it out as the wall does
+        have = {str(c.get("name", "")).strip() for c in read_json(f"{CONF}/streams.json", {}).get("cameras", []) if c.get("streams")}
+        positions = [k for k, n in enumerate(cams, 1) if n and (not have or n in have)]
+    return [(i, k, cams[k - 1]) for i, k in enumerate(positions, 1)]
+
+
 def tile_state(n, props=("width", "height", "video-codec", "hwdec-current", "estimated-vf-fps",
                           "decoder-frame-drop-count", "frame-drop-count", "time-pos")):
     """Ask tile n's player about itself through its control socket."""
     out = {}
     for prop in props:
         try:
-            with socket.socket(socket.AF_UNIX) as s:
-                s.settimeout(1.5)
-                s.connect(f"{STATE}/ipc/t{n}.sock")
-                s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 7}) + "\n").encode())
-                buf, until = b"", time.time() + 3
-                while True:
-                    chunk = s.recv(4096)
-                    if not chunk or time.time() > until:  # closed without answering, or never finishing
-                        raise OSError("no answer")
-                    buf += chunk
-                    line = next((l for l in buf.split(b"\n") if l.startswith(b"{") and b'"request_id"' in l), None)
-                    if line:
-                        r = json.loads(line)
-                        out[prop] = r.get("data") if r.get("error") == "success" else None
-                        break
+            out[prop] = ask_player(f"{STATE}/ipc/t{n}.sock", prop, 1.5)
         except (OSError, ValueError):
             out[prop] = None
             if prop == "width":
@@ -294,16 +322,13 @@ def summary(reason):
         "",
         "tiles now:",
     ]
-    cfg = read_json(f"{CONF}/config.json", {})
-    for i, name in enumerate(cfg.get("cameras") or [], 1):
-        if name:
-            lines.append(f"  cam{i}: " + json.dumps(tile_state(i)))
+    for player, tile, _ in players():
+        lines.append(f"  cam{tile}: " + json.dumps(tile_state(player)))
     return "\n".join(lines) + "\n"
 
 
 def parts(reason):
     """Every file of a bundle as (name, text), before anything is hidden."""
-    cfg = read_json(f"{CONF}/config.json", {})
     kernel = "".join(f"[{ts:10.3f}] {text}\n" for ts, text in kernel_lines()[-2500:]) or "(could not read the kernel log)\n"
     trouble = re.compile(r"(?i)oops|bug:|call trace|unable to handle|mutex fail|thrott|under-?voltage|out of memory|"
                          r"oom-kill|i/o error|ext4-fs.*error|(?:vchiq|mmal|codec|v4l2|rpivid|usb|mmc\d?).*(?:fail|error|time ?out|reset)")
@@ -322,9 +347,8 @@ def parts(reason):
         ("problems.txt", describe(problems()) or "(none)\n"),
         ("drivers.txt", run(["sh", "-c", "lsmod | grep -E 'bcm2835|v4l2|vc4|rpivid|videodev'; ls /dev/video* 2>&1"])),
     ]
-    for i, name in enumerate(cfg.get("cameras") or [], 1):
-        if name:
-            out.append((f"players/cam{i}.log", tail(f"{STATE}/logs/t{i}.log", 200, CHATTER)))
+    for player, tile, _ in players():
+        out.append((f"players/cam{tile}.log", tail(f"{STATE}/logs/t{player}.log", 200, CHATTER)))
     out.insert(0, ("README.txt", readme(reason)))
     return out
 
@@ -447,14 +471,22 @@ def classify(lines):
     return None
 
 
+_LOOKED = {"boot": None, "at": 0}
+
+
 def new_fault():
     """Look at the kernel messages that appeared since the last look. Returns classify's answer."""
     seen = read_json(CURSOR, {})
-    after = seen.get("at", 0) if seen.get("boot") == boot_id() else 0
+    boot = boot_id()
+    after = seen.get("at", 0) if seen.get("boot") == boot else 0
+    if _LOOKED["boot"] == boot:
+        after = max(after, _LOOKED["at"])  # what this process saw, in case the cursor cannot be written
     lines = kernel_lines()
     fresh = [(ts, t) for ts, t in lines if ts > after]
     if lines:
-        write_private(CURSOR, json.dumps({"boot": boot_id(), "at": max(ts for ts, _ in lines)}))
+        _LOOKED.update(boot=boot, at=max(ts for ts, _ in lines))
+        with contextlib.suppress(OSError):  # a full card must not hide a fault
+            write_private(CURSOR, json.dumps({"boot": boot, "at": _LOOKED["at"]}))
     return classify(fresh) if fresh else None
 
 
@@ -467,6 +499,15 @@ def may_restart(history, now=None):
     if sum(now - at < 86400 for at in done) >= 3:
         return False, "The Pi has restarted itself three times today, so it was not restarted again."
     return True, ""
+
+
+UNSAVED_UPTIME = 3600  # seconds the Pi must have been up before it restarts itself with no record of the last time
+
+
+def uptime():
+    with contextlib.suppress(OSError, ValueError), open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+    return 0.0
 
 
 def can_restart():
@@ -498,7 +539,7 @@ def react(kind, what, wall, tv_off, restart=restart_pi, wait=time.sleep, now=tim
             wait(15)
     try:
         bundle = build(kind)
-    except RuntimeError:  # a bundle that cannot be made safely is no reason to leave a dead wall as it is
+    except (RuntimeError, OSError):  # a bundle that cannot be made (not safely, or the card is full) is no reason to leave a dead wall as it is
         bundle = None
     if not bad:
         note, action = "The wall kept playing, so nothing was restarted.", "kept"
@@ -512,9 +553,16 @@ def react(kind, what, wall, tv_off, restart=restart_pi, wait=time.sleep, now=tim
         ok, why = may_restart(problems(), now())
         note, action = (f"Most tiles had stopped, so the Pi was restarted ({playing} of {total} were playing).", "restarted") \
             if ok else (why, "limit")
-    record(kind, what, action, note, bundle)
+    saved = True
+    try:
+        record(kind, what, action, note, bundle)
+    except OSError:  # the card is full or read-only
+        saved = False
     if action == "restarted":
-        restart()
+        if saved or uptime() >= UNSAVED_UPTIME:
+            restart()
+        else:  # no record could be kept, so the limits above cannot be enforced: restart at most once an hour
+            action = "limit"
     return action
 
 

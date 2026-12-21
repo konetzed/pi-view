@@ -32,6 +32,7 @@ CONF = f"{HOME}/.config/pi-view"
 STREAMS = f"{CONF}/streams.json"
 DIR = f"{HOME}/.local/state/pi-view"
 PIDS = f"{DIR}/tiles.pids"
+MAP = f"{DIR}/tiles.map"
 LOGS = f"{DIR}/logs"
 IPC = f"{DIR}/ipc"
 
@@ -90,6 +91,9 @@ HAVE = streams_known()
 # stop the other tiles from starting, and so never stop the wall.
 SKIPPED = [n for n in NAMES if n and HAVE is not None and n not in HAVE]
 TILES = [(n, spot, big) for n, spot, big in zip(NAMES, SPOTS, BIG) if n and n not in SKIPPED]
+# Players are numbered 1, 2, 3... with no gaps, but a tile with no camera (or no stream) leaves a gap on the wall. The logs
+# and notes say which tile of the wall they mean; the players' own files (t1.sock, t1.log) use their own numbers.
+POSITIONS = [k for k, (n, _, _) in enumerate(zip(NAMES, SPOTS, BIG), 1) if n and n not in SKIPPED]
 ORDER = [n for n, _, _ in TILES]
 RECTS = [spot for _, spot, _ in TILES]
 MEDIUM = [big for _, _, big in TILES]
@@ -104,12 +108,19 @@ DEFAULT_VARIANT = "rtsps+zc"  # encrypted stream, zero-copy decode
 os.makedirs(DIR, mode=0o700, exist_ok=True)
 
 
+_DEBUG, _DEBUG_LOCK = None, threading.Lock()
+
+
 def debug():
-    """debug.py, which sits beside this file (scripts run isolated, so it cannot simply be imported)."""
-    spec = importlib.util.spec_from_file_location("pi_view_debug", os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """debug.py, which sits beside this file (scripts run isolated, so it cannot simply be imported). Loaded once."""
+    global _DEBUG
+    with _DEBUG_LOCK:
+        if _DEBUG is None:
+            spec = importlib.util.spec_from_file_location("pi_view_debug", os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug.py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _DEBUG = module
+    return _DEBUG
 
 
 def send(pid, sig):
@@ -228,6 +239,9 @@ def setup():
               file=sys.stderr, flush=True)
     os.makedirs(LOGS, mode=0o700, exist_ok=True)
     os.makedirs(IPC, mode=0o700, exist_ok=True)
+    with open(MAP + ".tmp", "w") as f:  # tells the debug bundle which tile each player is
+        json.dump(POSITIONS, f)
+    os.replace(MAP + ".tmp", MAP)
     env = dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=wayland_display())
     return by_name, env
 
@@ -276,7 +290,7 @@ def restart(n, quality, hwdec):
     pids[n - 1] = launch(n - 1, quality, hwdec, env, by_name)
     with open(PIDS, "w") as f:
         f.write("\n".join(map(str, pids)))
-    print(f"restarted tile {n} ({ORDER[n - 1]}): quality={quality} hwdec={hwdec}")
+    print(f"restarted tile {POSITIONS[n - 1]} ({ORDER[n - 1]}): quality={quality} hwdec={hwdec}")
 
 
 def shutting_down():
@@ -347,7 +361,7 @@ class Notes:
             playing = count_playing()
             ms = console_reply()
             answer = f"the UniFi console answered in {ms} ms" if ms is not None else "the UniFi console did not answer"
-            names = ", ".join(f"tile {i + 1} {ORDER[i]}" for i in tiles)
+            names = ", ".join(f"tile {POSITIONS[i]} {ORDER[i]}" for i in tiles)
             with open(DROPS, "a") as f:
                 f.write(f"{time.strftime('%F %T')} GROUP {len(tiles)} tiles stalled together: {names}; "
                         f"{playing} of {len(ORDER)} tiles playing; {answer}\n")
@@ -399,7 +413,10 @@ class Notes:
         found = d.new_fault()  # the kernel's message may have come in the last few seconds
         if found:
             return self.react((time.time(), *found))
-        bundle = d.build("wall-stalled")
+        try:
+            bundle = d.build("wall-stalled")
+        except (RuntimeError, OSError):  # not safely, or the card is full: the note is still worth keeping
+            bundle = None
         d.record("wall-stalled", "Most of the cameras stalled at once", "kept",
                  "The kernel showed no decoder trouble, so this looks like the network or the cameras, and nothing was restarted.",
                  bundle)
@@ -441,6 +458,7 @@ def stop_when_off():
 def watch(quality, hwdec):
     """Supervisor: restart any tile whose player has ended, log each drop, back off if one keeps failing."""
     by_name, env = setup()
+    debug()  # load it now: asking the players needs it, and a failure here should be seen at once, not look like stalls
     with open(WATCH_PID, "w") as f:
         f.write(str(os.getpid()))
     last_start = {}   # tile -> time of last (re)start
@@ -502,10 +520,17 @@ def watch(quality, hwdec):
                 trim(path)
             for i, pid in enumerate(pids):  # one player at a time: a player that starts again starts its log again
                 if i not in pending and i not in term_at and alive(pid) and log_size(i) > LOG_MAX:
-                    print(f"tile {i + 1}: its player's log is {log_size(i) // 1048576} MB, so the player is restarted", flush=True)
+                    print(f"tile {POSITIONS[i]}: its player's log is {log_size(i) // 1048576} MB, so the player is restarted", flush=True)
                     send(pid, signal.SIGTERM)
                     term_at[i] = now
                     break
+        due = [] if os.path.exists(TV_OFF) else [
+            i for i, pid in enumerate(pids)
+            if i not in pending and i not in term_at and now >= next_check.get(i, 0)
+            and now - last_start.get(i, 0) > STALL_WARMUP and alive(pid)]
+        got = ipc_get_many([i + 1 for i in due], "time-pos") if due else {}
+        if due:
+            now = time.time()  # the asking took a moment
         for i, pid in enumerate(pids):
             if i in pending:
                 continue
@@ -520,14 +545,14 @@ def watch(quality, hwdec):
                     moved_at[i] = now  # TV is off on purpose: no stall checks, and a fresh grace period when it wakes
                 elif now >= next_check.get(i, 0) and now - last_start.get(i, 0) > STALL_WARMUP:
                     next_check[i] = now + STALL_EVERY
-                    pos = ipc_get(i + 1, "time-pos")
+                    pos = got.get(i + 1)
                     if isinstance(pos, (int, float)) and pos != last_pos.get(i):
                         last_pos[i] = pos
                         moved_at[i] = now  # the stream clock moved, so frames are flowing
                     elif now - max(moved_at.get(i, 0), last_start.get(i, 0)) >= STALL_AFTER:
                         idle = now - max(moved_at.get(i, 0), last_start.get(i, 0))
                         with open(DROPS, "a") as f:
-                            f.write(f"{time.strftime('%F %T')} tile {i + 1} {ORDER[i]} STALLED (no video progress for {idle:.0f}s); stopping player\n")
+                            f.write(f"{time.strftime('%F %T')} tile {POSITIONS[i]} {ORDER[i]} STALLED (no video progress for {idle:.0f}s); stopping player\n")
                         send(pid, signal.SIGTERM)
                         term_at[i] = now
                         notes.stalled(now, i)
@@ -545,7 +570,7 @@ def watch(quality, hwdec):
             else:
                 with open(DROPS, "a") as f:  # stamped with when it was seen, not when it is restarted
                     at = time.strftime("%F %T", time.localtime(seen))
-                    f.write(f"{at} tile {i + 1} {ORDER[i]} ended after {up:.0f}s; restart in {delay}s\n")
+                    f.write(f"{at} tile {POSITIONS[i]} {ORDER[i]} ended after {up:.0f}s; restart in {delay}s\n")
             pending[i] = seen + delay
         for i, when in list(pending.items()):
             if now >= when:
@@ -679,9 +704,10 @@ def count_playing():
         pids = [int(x) for x in open(PIDS).read().split()]
     except FileNotFoundError:
         pids = []
-    before = {i: ipc_get(i, "time-pos") for i, pid in enumerate(pids, 1) if alive(pid)}
+    before = ipc_get_many([i for i, pid in enumerate(pids, 1) if alive(pid)], "time-pos")
     time.sleep(3)
-    return sum(1 for i, pos in before.items() if pos is not None and ipc_get(i, "time-pos") not in (None, pos))
+    after = ipc_get_many(list(before), "time-pos")
+    return sum(1 for i, pos in before.items() if pos is not None and after[i] not in (None, pos))
 
 
 def health():
@@ -690,29 +716,28 @@ def health():
 
 
 def ipc_get(i, prop):
-    """One property of tile i's player, or None if it does not answer (including when it closes without answering)."""
-    s = None
+    """One property of player i, or None if it does not answer (including when it closes without answering)."""
     try:
-        s = socket.socket(socket.AF_UNIX)
-        s.settimeout(2)
-        s.connect(f"{IPC}/t{i}.sock")
-        s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 7}) + "\n").encode())
-        buf, until = b"", time.time() + 3
-        while time.time() < until:
-            chunk = s.recv(4096)
-            if not chunk:  # the player closed the socket: it is not going to answer
-                return None
-            buf += chunk
-            for line in buf.split(b"\n"):
-                if line.startswith(b"{") and b'"request_id"' in line:
-                    r = json.loads(line)
-                    return r.get("data") if r.get("error") == "success" else None
-        return None
+        return debug().ask_player(f"{IPC}/t{i}.sock", prop, 2)
     except Exception:
         return None
-    finally:
-        if s:
-            s.close()
+
+
+def ipc_get_many(players, prop, wait=3):
+    """{player: value or None} for several players, asked at the same time, so that players which do not answer cost
+    one wait between them and not one wait each."""
+    answers = {}
+
+    def ask(i):
+        answers[i] = ipc_get(i, prop)
+
+    threads = [threading.Thread(target=ask, args=(i,), daemon=True) for i in players]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + wait
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    return {i: answers.get(i) for i in players}
 
 
 def cpu_sample():
@@ -755,11 +780,11 @@ def stats(seconds):
     print(f"total CPU busy: {busy:.0f}% of {os.cpu_count()} cores   mpv total: {mpv_cores:.2f} cores")
     print(f"temp: {vc('measure_temp')}   throttled: {vc('get_throttled')}   arm clock: {vc('measure_clock', 'arm')}")
     print(f"{'tile':<5}{'camera':<28}{'video':<10}{'codec':<8}{'hwdec':<16}{'fps':<7}{'dec-drop':<9}{'vo-drop':<8}")
-    for i, name in enumerate(ORDER, 1):
+    for i, name in enumerate(ORDER, 1):  # i is the player; the tile is where it is on the wall
         w, h = ipc_get(i, "width"), ipc_get(i, "height")
         fps = ipc_get(i, "estimated-vf-fps")
         print(
-            f"{i:<5}{name[:27]:<28}{(f'{w}x{h}' if w else '-'):<10}"
+            f"{POSITIONS[i - 1]:<5}{name[:27]:<28}{(f'{w}x{h}' if w else '-'):<10}"
             f"{str(ipc_get(i, 'video-codec') or '-').split(' ')[0][:7]:<8}{str(ipc_get(i, 'hwdec-current')):<16}"
             f"{(f'{fps:.1f}' if isinstance(fps, (int, float)) else '-'):<7}"
             f"{str(ipc_get(i, 'decoder-frame-drop-count')):<9}{str(ipc_get(i, 'frame-drop-count')):<8}"

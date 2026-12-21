@@ -283,6 +283,95 @@ open("{self.home}/sudo.calls", "a").write(" ".join(sys.argv[1:]) + "\\n")''')
         self.assertEqual((action, len(restarted)), ("restarted", 1))
         self.assertEqual((problems[-1]["action"], problems[-1]["bundle"]), ("restarted", None))
 
+    def test_a_dead_wall_is_restarted_when_the_card_is_full(self):
+        def full(*args, **kw):
+            raise OSError(28, "No space left on device")
+        self.d.build = full  # no bundle
+        self.d.write_private = full  # and no record, so the limits cannot be enforced
+        self.d.uptime = lambda: 7200.0  # but the Pi has been up long enough that this cannot be a loop
+        action, restarted, _ = self.react(0)
+        self.assertEqual((action, len(restarted)), ("restarted", 1))
+
+    def test_with_no_record_a_restart_is_held_back_soon_after_booting(self):
+        def full(*args, **kw):
+            raise OSError(28, "No space left on device")
+        self.d.write_private = full
+        self.d.uptime = lambda: 300.0  # it may have restarted itself five minutes ago: this could be a loop
+        action, restarted, _ = self.react(0)
+        self.assertEqual((action, restarted), ("limit", []))
+
+    def test_a_kernel_fault_is_still_seen_when_the_cursor_cannot_be_written(self):
+        def full(*args, **kw):
+            raise OSError(28, "No space left on device")
+        self.d.write_private = full
+        self.write_kernel(["[   99.000000] Unable to handle kernel NULL pointer dereference",
+                           "[   99.000100] pc : buffer_from_host+0x40 [bcm2835_mmal_vchiq]"])
+        first = self.d.new_fault()
+        self.assertEqual(first[0], "decoder-crash")
+        self.assertIsNone(self.d.new_fault())  # and not seen again on every look
+
+    def test_players_and_tiles_are_numbered_apart_when_there_are_gaps(self):
+        conf = f"{self.home}/.config/pi-view/config.json"
+        put(conf, json.dumps({"layout": "4", "cameras": ["", "Driveway", "", "Front door"], "fit": []}))
+        self.assertEqual(self.d.players(), [(1, 2, "Driveway"), (2, 4, "Front door")])
+        # a camera with no stream leaves its tile empty as well, so the players after it move up
+        put(f"{self.home}/.config/pi-view/streams.json", json.dumps({"cameras": [
+            {"name": "Driveway", "streams": {}}, {"name": "Front door", "streams": {"low": "rtsp://192.0.2.77:7447/x"}}]}))
+        self.assertEqual(self.d.players(), [(1, 4, "Front door")])
+        # the wall says which tiles it really started, and that is what counts
+        put(f"{self.home}/.local/state/pi-view/tiles.map", json.dumps([2, 4]))
+        self.assertEqual(self.d.players(), [(1, 2, "Driveway"), (2, 4, "Front door")])
+        put(f"{self.home}/.local/state/pi-view/tiles.map", "[9, 12]")  # nonsense is ignored
+        self.assertEqual(self.d.players(), [(1, 4, "Front door")])
+
+    def test_a_bundle_takes_each_players_log_from_its_own_file_under_the_tile_it_is_on(self):
+        put(f"{self.home}/.config/pi-view/config.json",
+            json.dumps({"layout": "4", "cameras": ["", "Driveway", "", "Front door"], "fit": []}))
+        put(f"{self.home}/.local/state/pi-view/logs/t1.log", "[ 1.0][i][cplayer] the first player\n")
+        put(f"{self.home}/.local/state/pi-view/logs/t2.log", "[ 2.0][i][cplayer] the second player\n")
+        files = dict(self.d.parts("test"))
+        self.assertIn("first player", files["players/cam2.log"])  # Driveway is tile 2 and the first player
+        self.assertIn("second player", files["players/cam4.log"])
+        self.assertNotIn("players/cam1.log", files)
+
+    def reply_server(self, *pieces):
+        """A control socket that answers the first request with these pieces, a moment apart."""
+        import socket
+        import threading
+        path = f"{self.home}/p.sock"
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(path)
+        server.listen()
+        self.addCleanup(server.close)
+
+        def serve():
+            client, _ = server.accept()
+            client.recv(4096)
+            for piece in pieces:
+                if piece is None:
+                    break
+                client.sendall(piece)
+                time.sleep(0.2)
+            client.close()
+        threading.Thread(target=serve, daemon=True).start()
+        return path
+
+    def test_a_reply_that_arrives_in_pieces_is_read_whole(self):
+        path = self.reply_server(b'{"data": ', b'42, "request_id": 7, "error": "success"}\n')
+        self.assertEqual(self.d.ask_player(path, "time-pos"), 42)
+
+    def test_other_lines_from_a_player_are_skipped(self):
+        path = self.reply_server(b'{"event": "tick"}\n{"data": 1.5, "request_id": 3, "error": "success"}\n'
+                                 b'{"data": 8, "request_id": 7, "error": "success"}\n')
+        self.assertEqual(self.d.ask_player(path, "time-pos"), 8)
+
+    def test_a_player_that_never_finishes_its_reply_gives_up_on_time(self):
+        path = self.reply_server(b'{"data": 4')
+        started = time.monotonic()
+        with self.assertRaises(OSError):
+            self.d.ask_player(path, "time-pos", timeout=1)
+        self.assertLess(time.monotonic() - started, 3)
+
     def test_a_working_wall_is_left_alone(self):
         self.assertEqual(self.react(5)[:2], ("kept", []))
 

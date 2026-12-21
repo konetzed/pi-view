@@ -139,9 +139,9 @@ def parse_backup(data):
     key = data.get("apiKey")
     if key is not None and not (isinstance(key, str) and re.fullmatch(KEY_CHARS, key)):
         raise Problem("The API key in the backup does not look right.")
+    made, version = data.get("made", ""), data.get("version", "")  # each read once: a missing one is simply blank
     return {"settings": settings, "tv": tv, "key": key,
-            "made": str(data["made"])[:20] if text(data.get("made", ""), 20) else "",
-            "version": str(data["version"])[:20] if text(data.get("version", ""), 20) else ""}
+            "made": made[:20] if text(made, 20) else "", "version": version[:20] if text(version, 20) else ""}
 
 
 def lookup_message(stderr, console):
@@ -699,7 +699,10 @@ class Wall:
                     out["lookupError"] = lookup_message(r.stderr, cfg["console"])
             except subprocess.TimeoutExpired:
                 out["lookupError"] = "UniFi Protect took too long to answer."
-        if configured() and not out["lookupError"] and str(cfg.get("layout")) in LAYOUT_TILES:
+        if configured() and not out["lookupError"] and not cfg.get("layout") and isinstance(cfg.get("grid"), list):
+            self.restart()  # a wall set by hand with a grid has no layout to apply: restart it as it was saved
+            out["restarted"] = True
+        elif configured() and not out["lookupError"] and str(cfg.get("layout")) in LAYOUT_TILES:
             usable = {c["name"] for c in self.cameras() if c["usable"]}
             wanted = [str(t) for t in cfg.get("cameras") or []]
             out["missing"] = list(dict.fromkeys(t for t in wanted if t and t not in usable))
