@@ -447,7 +447,7 @@ class Wall:
         with contextlib.suppress(OSError), open(f"{STATE}/drops.log", "rb") as f:
             today = time.strftime("%F").encode()
             f.seek(max(0, f.seek(0, os.SEEK_END) - 1048576))  # the end of it: a day is far less than that
-            drops = sum(line.startswith(today) for line in f)
+            drops = sum(line.startswith(today) and b" GROUP " not in line[:30] for line in f)  # one tile each, not the notes
         up = updater()
 
         def newest():

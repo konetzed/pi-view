@@ -141,7 +141,7 @@ edit `config.json` by hand. Then run `systemctl --user restart pi-view`.
 | see how it is doing | `pi-view status` |
 | count playing tiles | `pi-view health` |
 | see each tile | `pi-view stats` |
-| see dropped streams | `pi-view drops` |
+| see dropped streams (and the note when three or more cameras stall together) | `pi-view drops` |
 
 Each tile uses the encrypted stream and zero-copy decoding. To give a tile the Medium stream, put
 `{"6": "rtsps+zc+med"}` in `~/.local/state/pi-view/variants.json` and restart.
@@ -191,6 +191,10 @@ log is lost at a restart, so the bundle comes first). It does not restart while 
 on the page, within half an hour of a restart, or more than three times a day. If most cameras stall at once and
 the kernel shows nothing wrong, it saves a bundle and leaves the Pi alone, since that points at the network or the
 cameras. The page lists what happened under **Problems and debug**, and `pi-view problems` prints the same.
+
+When three or more cameras stall within a minute, `drops.log` gets one `GROUP` line: which tiles, how many tiles
+still play, and whether the UniFi console answers the Pi. If it answers and the other tiles keep playing, the Pi's
+own network is fine and the trouble is between the console and those cameras. That line is not counted as a drop.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/problems-dark.png">

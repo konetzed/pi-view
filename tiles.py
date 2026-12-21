@@ -295,6 +295,20 @@ LOG_MAX = int(os.environ.get("PI_VIEW_LOG_MAX", 50 * 1024 * 1024))  # bytes: a p
 TEXT_MAX = int(os.environ.get("PI_VIEW_TEXT_MAX", 5 * 1024 * 1024))  # bytes: the drop, sample and TV logs are cut to a fifth
 TRIM_EVERY = float(os.environ.get("PI_VIEW_TRIM_EVERY", 600))  # seconds between looks at how big the logs are
 TV_OFF = f"{DIR}/tv-off"  # exists while tv.py has put the TV in standby
+CONSOLE_PORT = int(os.environ.get("PI_VIEW_CONSOLE_PORT", 7441))  # where the UniFi console serves the encrypted streams
+
+
+def console_reply(timeout=3):
+    """How many milliseconds the UniFi console takes to accept a connection for streams, or None if it does not."""
+    try:
+        with open(STREAMS) as f:
+            host = json.load(f)["host"]
+        start = time.monotonic()
+        with socket.create_connection((host, CONSOLE_PORT), timeout=timeout):
+            pass
+        return max(1, round((time.monotonic() - start) * 1000))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 class Notes:
@@ -303,11 +317,14 @@ class Notes:
     Either way a debug bundle is saved. If the decoder failed and the wall really is down, the Pi is restarted."""
     PACE = float(os.environ.get("PI_VIEW_PACE", "1"))  # the tests run it faster
     LOOK_EVERY, WAIT = 10 * PACE, 30 * PACE   # seconds between looks at the kernel's log; how long after a fault before judging the wall
+    GROUP_MIN = 3                              # this many tiles stalling within a minute is one event, not three
+    GROUP_WAIT, GROUP_EVERY = 10 * PACE, 120 * PACE   # seconds to let the rest of the group stall; between lines for a long one
 
     def __init__(self):
         self.debug = None
         self.next_look, self.fault, self.busy = 0, None, False
         self.stalls = {}   # tile -> when it last stalled
+        self.group_at = float("-inf")
 
     def lib(self):
         self.debug = self.debug or debug()
@@ -316,6 +333,26 @@ class Notes:
     def stalled(self, now, tile):
         self.stalls = {i: t for i, t in self.stalls.items() if now - t < 60}
         self.stalls[tile] = now
+        if len(self.stalls) >= self.GROUP_MIN and now - self.group_at >= self.GROUP_EVERY:
+            self.group_at = now
+            threading.Thread(target=self.report_group, args=(now,), daemon=True).start()
+
+    def report_group(self, started):
+        """Several cameras stalling together is rarely the Pi's doing. Write one line that says which, how many tiles
+        still play, and whether the console answers, so the next such event shows where to look. Never keeps the wall
+        waiting: it runs on its own thread."""
+        try:
+            time.sleep(self.GROUP_WAIT)  # the last cameras of the group stall a few seconds after the first
+            tiles = sorted(i for i, t in dict(self.stalls).items() if t >= started - 60)
+            playing = count_playing()
+            ms = console_reply()
+            answer = f"the UniFi console answered in {ms} ms" if ms is not None else "the UniFi console did not answer"
+            names = ", ".join(f"tile {i + 1} {ORDER[i]}" for i in tiles)
+            with open(DROPS, "a") as f:
+                f.write(f"{time.strftime('%F %T')} GROUP {len(tiles)} tiles stalled together: {names}; "
+                        f"{playing} of {len(ORDER)} tiles playing; {answer}\n")
+        except Exception as e:  # a note about trouble must never be trouble
+            print(f"group stall note: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
     def look(self, now, total):
         if self.busy:
@@ -417,7 +454,8 @@ def watch(quality, hwdec):
             last_start[i] = time.time()
     pending = {}      # tile -> time at which to restart it (restarts never block detection of other drops)
     # Stall detection: a player that is alive but whose stream clock (mpv time-pos) has stopped is stuck.
-    STALL_EVERY, STALL_AFTER, STALL_WARMUP = 5, 20, 20   # seconds: check interval, no-progress limit, grace after start
+    stall_pace = float(os.environ.get("PI_VIEW_STALL_PACE", "1"))  # the tests run it faster
+    STALL_EVERY, STALL_AFTER, STALL_WARMUP = 5 * stall_pace, 20 * stall_pace, 20 * stall_pace   # seconds: check interval, no-progress limit, grace after start
     last_pos, moved_at = {}, {}   # tile -> last time-pos seen / when it last changed
     next_check = {}               # tile -> when to query it next
     term_at = {}                  # tile -> when we sent SIGTERM to a stalled player (SIGKILL follows if it lingers)

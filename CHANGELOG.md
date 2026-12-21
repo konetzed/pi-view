@@ -2,6 +2,9 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.8
+- When three or more cameras stall together, one line in the drop log says which, how many tiles still play, and whether the UniFi console answers the Pi
+
 ## 0.3.7
 - Backup and restore: save the settings to a file and put them back, on this Pi or a new one (step 5 on the page, or pi-view backup and pi-view restore)
 - A camera that was offline when the cameras were found no longer stops the wall from starting: its tile stays empty

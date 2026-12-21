@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -42,7 +43,7 @@ while True:
     if os.path.exists(os.environ["HOME"] + "/closing"):  # a player that is shutting down closes without answering
         client.close()
         continue
-    stuck = os.path.exists(os.environ["HOME"] + "/frozen")  # a player whose decoder has hung shows the same time for ever
+    stuck = os.path.exists(os.environ["HOME"] + "/frozen") or os.path.exists(os.environ["HOME"] + "/frozen-" + os.path.basename(path))  # a player whose decoder has hung shows the same time for ever
     client.sendall((json.dumps({"data": 1.0 if stuck else time.monotonic(), "error": "success", "request_id": 7}) + "\\n").encode())
     client.close()
 """
@@ -550,6 +551,51 @@ with open("{self.home}/sudo.calls", "a") as f:
         self.assertTrue(0 < len(kept) < 400 and kept[-1].endswith("line 0399") and kept[0].startswith("2026-"), kept[:2])
         self.assertLessEqual(sum(len(l) + 1 for l in kept), 1100)
         self.assertEqual(self.tiles("health").returncode, 0)
+
+    def freeze_and_read_drops(self, freeze, console_listening, wait=14):
+        """Start the wall with fast stall checks, freeze the named players, and return the drop log's lines."""
+        console = socket.socket()
+        console.bind(("127.0.0.1", 0))
+        console.listen()
+        port = console.getsockname()[1]
+        if not console_listening:
+            console.close()
+        self.addCleanup(console.close)
+        with open(f"{self.home}/.config/pi-view/streams.json") as f:
+            streams = json.load(f)
+        streams["host"] = "127.0.0.1"
+        with open(f"{self.home}/.config/pi-view/streams.json", "w") as f:
+            json.dump(streams, f)
+        env = dict(self.env, PI_VIEW_STALL_PACE="0.05", PI_VIEW_CONSOLE_PORT=str(port))
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=env, stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(5)
+        for name in freeze:
+            open(f"{self.home}/{name}", "w").close()
+        time.sleep(wait)
+        service.send_signal(signal.SIGTERM)
+        service.wait(20)
+        with open(f"{self.home}/.local/state/pi-view/drops.log") as f:
+            return f.read().splitlines()
+
+    def test_several_cameras_stalling_together_are_noted_with_what_the_pi_can_see(self):
+        lines = self.freeze_and_read_drops(["frozen"], console_listening=True)
+        group = [x for x in lines if " GROUP " in x]
+        self.assertTrue(group, lines)
+        self.assertRegex(group[0], r"GROUP 4 tiles stalled together: tile 1 cam 0, tile 2 cam 1, tile 3 cam 2, tile 4 cam 3; "
+                                   r"\d of 4 tiles playing; the UniFi console answered in \d+ ms$")
+        self.assertNotIn("127.0.0.1", group[0])  # the console's address is never written to a log
+
+    def test_the_note_says_when_the_console_does_not_answer(self):
+        lines = self.freeze_and_read_drops(["frozen"], console_listening=False)
+        group = [x for x in lines if " GROUP " in x]
+        self.assertTrue(group, lines)
+        self.assertTrue(group[0].endswith("the UniFi console did not answer"), group[0])
+
+    def test_two_stalled_cameras_are_not_a_group(self):
+        lines = self.freeze_and_read_drops(["frozen-t1.sock", "frozen-t2.sock"], console_listening=True)
+        self.assertEqual(len([x for x in lines if " STALLED " in x and ("tile 1 " in x or "tile 2 " in x)]) >= 2, True, lines)
+        self.assertFalse([x for x in lines if " GROUP " in x], lines)
 
     def test_the_web_page_comes_and_goes_with_the_version(self):
         self.release("v0.1.0", web=False)

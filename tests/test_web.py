@@ -310,6 +310,17 @@ class Web(unittest.TestCase):
         with open(f"{REPO}/.gitattributes") as f:
             self.assertIn("docs/ export-ignore", f.read())  # the Pi's upgrade archive does not carry them
 
+    def test_a_group_note_is_not_counted_as_a_dropped_tile(self):
+        today = time.strftime("%F")
+        os.makedirs(f"{self.home}/.local/state/pi-view", exist_ok=True)
+        with open(f"{self.home}/.local/state/pi-view/drops.log", "w") as f:
+            f.write(f"{today} 10:00:01 tile 2 Driveway STALLED (no video progress for 20s); stopping player\n"
+                    f"{today} 10:00:03 tile 3 Garage STALLED (no video progress for 20s); stopping player\n"
+                    f"{today} 10:00:12 GROUP 2 tiles stalled together: tile 2 Driveway, tile 3 Garage; 7 of 9 tiles playing; "
+                    "the UniFi console answered in 3 ms\n")
+        self.pair()
+        self.assertEqual(self.status()["drops"], 2)
+
     def test_guessing_is_stopped(self):
         code = self.tv_code()
         wrong = f"{(int(code) + 1) % 10**6:06d}"
