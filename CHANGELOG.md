@@ -2,6 +2,9 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.5
+- Debug bundle downloads take the file name from the list of saved bundles, which closes two code scanning alerts (it was not exploitable)
+
 ## 0.3.4
 - Saved layouts: give the wall's arrangement a name, then switch back to it with one click
 - A saved layout keeps the shape, the camera in each tile, and Fill or Fit
