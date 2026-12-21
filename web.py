@@ -10,6 +10,8 @@ home network: it speaks plain HTTP. It never sends the API key or a stream addre
   web.py code            print a one-time pairing code, for when you cannot see the TV
   web.py layouts         list the saved layouts
   web.py layout NAME     switch the wall to a saved layout
+  web.py backup [FILE] [--with-key]   save the settings to a file (the API key only with --with-key)
+  web.py restore FILE [--yes]         put a backup back and restart the wall
   web.py pairings        list the paired browsers
   web.py unpair ID|all   remove one of them, or all
 """
@@ -42,12 +44,22 @@ SESSIONS = f"{CONF}/sessions.json"
 SHELL_CODE = f"{STATE}/pair-code"  # the one-time code from "web.py code"
 PORT = int(os.environ.get("PI_VIEW_PORT", "8080"))
 
+CONSOLE = r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}"  # an address for UniFi Protect
+KEY_CHARS = r"[\x21-\x7e]{8,200}"  # what an API key may look like
+TIME = r"([01]\d|2[0-3]):[0-5]\d"  # a time of day for the TV schedule
 LAYOUT_TILES = {"1": 1, "4": 4, "6": 6, "9": 9, "16": 16}  # the shapes are in tiles.py and web/index.html
 NAME_MAX = 40  # longest name for a saved layout
 MAX_SAVED = 30  # most saved layouts
 CODE_LIFE = 600  # seconds a pairing code works
 SHOW_FOR = 120  # seconds the code stays on a set-up TV after someone asks for it
+LOOKUP_TIMEOUT = float(os.environ.get("PI_VIEW_LOOKUP_TIMEOUT", "300"))  # seconds a camera lookup may take
+SHOW_EVERY = 600  # a wall that is set up is covered by the code at most once in this many seconds
+WAIT_FIRST, WAIT_MOST = 30, 3600  # seconds to wait after the first round of wrong codes, doubling up to the most
 TRIES = 5  # wrong codes before a new one is made
+BACKUP_MAX = 200000  # bytes: the biggest file taken as a backup
+BACKUP_KEYS = ("console", "screen", "layout", "grid", "cameras", "fit", "cec_device", "cec_address", "savedLayouts",
+               "stopWhenTvOff", "autoRestart")  # the settings in config.json that a backup holds
+KEEP_IF_ABSENT = ("console", "screen", "cec_device", "cec_address")  # a backup without these leaves them as they are
 
 
 def padded(tiles, n):
@@ -57,6 +69,88 @@ def padded(tiles, n):
 
 class Problem(Exception):
     """Something to tell the person using the page."""
+
+
+def parse_backup(data):
+    """What a backup file holds, checked and cleaned. Anything that is not understood is refused, never guessed at."""
+    bad = Problem("That is not a pi-view backup.")
+    version = data.get("pi-view-backup") if isinstance(data, dict) else None
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise bad
+    if version != 1:
+        raise Problem("That backup is from a newer pi-view. Upgrade this Pi first.")
+    raw = data.get("settings")
+    if not isinstance(raw, dict):
+        raise bad
+
+    def text(v, most):
+        return isinstance(v, str) and len(v) <= most and v.isprintable()
+
+    def names(v):  # a list of camera names, where "" is an empty tile
+        return isinstance(v, list) and len(v) <= 16 and all(text(n, 100) for n in v)
+
+    def numbers(v, low, high):
+        return (isinstance(v, list) and len(v) == 2
+                and all(isinstance(n, int) and not isinstance(n, bool) and low <= n <= high for n in v))
+
+    checks = {
+        "console": lambda v: isinstance(v, str) and re.fullmatch(CONSOLE, v),
+        "screen": lambda v: numbers(v, 100, 10000),
+        "layout": lambda v: isinstance(v, str) and v in LAYOUT_TILES,
+        "grid": lambda v: numbers(v, 1, 4),
+        "cameras": names,
+        "fit": names,
+        "cec_device": lambda v: isinstance(v, str) and re.fullmatch(r"/dev/cec\d{1,2}", v),
+        "cec_address": lambda v: isinstance(v, str) and re.fullmatch(r"\d{1,2}(\.\d{1,2}){3}", v),
+        "stopWhenTvOff": lambda v: isinstance(v, bool),
+        "autoRestart": lambda v: isinstance(v, bool),
+    }
+    settings = {}
+    for key in BACKUP_KEYS:
+        if key == "savedLayouts" or key not in raw:
+            continue
+        if not checks[key](raw[key]):
+            raise Problem(f"The backup holds a setting that does not look right ({key}).")
+        settings[key] = raw[key]
+    if "cameras" in settings and "layout" in settings:
+        if len(settings["cameras"]) > LAYOUT_TILES[settings["layout"]]:
+            raise Problem("The backup holds a setting that does not look right (cameras).")
+        settings["cameras"] = padded(settings["cameras"], LAYOUT_TILES[settings["layout"]])
+    if "savedLayouts" in raw:
+        saved = raw["savedLayouts"]
+        if not isinstance(saved, list) or len(saved) > MAX_SAVED:
+            raise Problem("The backup holds a setting that does not look right (savedLayouts).")
+        settings["savedLayouts"] = []
+        for p in saved:
+            if not (isinstance(p, dict) and text(p.get("name"), NAME_MAX) and p["name"] and str(p.get("layout")) in LAYOUT_TILES
+                    and names(p.get("tiles")) and names(p.get("fit", []))
+                    and len(p["tiles"]) <= LAYOUT_TILES[str(p["layout"])]):
+                raise Problem("The backup holds a setting that does not look right (savedLayouts).")
+            settings["savedLayouts"].append({"name": p["name"], "layout": str(p["layout"]),
+                                             "tiles": padded(p["tiles"], LAYOUT_TILES[str(p["layout"])]),
+                                             "fit": sorted(set(p.get("fit", [])))})
+    tv = data.get("tv", {})
+    if not isinstance(tv, dict) or not isinstance(tv.get("enabled", False), bool):
+        raise Problem("The backup holds a setting that does not look right (tv).")
+    tv = {"enabled": tv.get("enabled", False), "off": tv.get("off", ""), "on": tv.get("on", "")}
+    if tv["enabled"] and not (re.fullmatch(TIME, str(tv["off"])) and re.fullmatch(TIME, str(tv["on"]))
+                              and tv["off"] != tv["on"]):
+        raise Problem("The backup holds a setting that does not look right (tv).")
+    key = data.get("apiKey")
+    if key is not None and not (isinstance(key, str) and re.fullmatch(KEY_CHARS, key)):
+        raise Problem("The API key in the backup does not look right.")
+    return {"settings": settings, "tv": tv, "key": key,
+            "made": str(data["made"])[:20] if text(data.get("made", ""), 20) else "",
+            "version": str(data["version"])[:20] if text(data.get("version", ""), 20) else ""}
+
+
+def lookup_message(stderr, console):
+    """What went wrong with a camera lookup, from what discover.py said."""
+    if "HTTP 401" in stderr or "HTTP 403" in stderr:
+        return "UniFi Protect did not accept that API key."
+    if "HTTP 0" in stderr:
+        return f"Could not reach UniFi Protect at {console}."
+    return "No cameras with streams were found there."
 
 
 def read_json(path, default):
@@ -112,40 +206,47 @@ def same(given, code):
 class Pairing:
     """The code on the TV, and the browsers that have typed it."""
 
+    clock = staticmethod(time.time)  # the tests move it
+
     def __init__(self):
         self.lock = threading.Lock()
-        self.code, self.made, self.wrong, self.wait_until = "", 0.0, 0, 0.0
-        self.show_until = 0.0
+        self.code, self.made, self.wrong, self.wait_until, self.rounds = "", 0.0, 0, 0.0, 0
+        self.show_until = self.show_next = 0.0
 
     def current(self):
         with self.lock:
-            if not self.code or time.time() - self.made > CODE_LIFE:
+            if not self.code or self.clock() - self.made > CODE_LIFE:
                 self._new()
             return self.code
 
     def _new(self):
-        self.code, self.made, self.wrong = f"{secrets.randbelow(10**6):06d}", time.time(), 0
+        self.code, self.made, self.wrong = f"{secrets.randbelow(10**6):06d}", self.clock(), 0
 
     def pair(self, code, who=None):
         """Return a new session token if the code is right: the one on the TV, or one from the command line."""
         right = self.current()
         given = str(code).replace(" ", "")
         with self.lock:
-            if time.time() < self.wait_until:
-                raise Problem("Too many wrong codes. Wait half a minute and use the new code on the TV.")
+            if self.clock() < self.wait_until:
+                left = int(self.wait_until - self.clock()) + 1
+                wait = f"{left} seconds" if left < 90 else f"{(left + 59) // 60} minutes"
+                raise Problem(f"Too many wrong codes. Wait {wait}, then use the new code on the TV.")
             shell = read_json(SHELL_CODE, {})
-            from_shell = shell.get("until", 0) > time.time() and same(given, shell.get("code"))
+            from_shell = shell.get("until", 0) > self.clock() and same(given, shell.get("code"))
             if not from_shell and not same(given, right):
                 self.wrong += 1
                 if self.wrong >= TRIES:
                     self._new()
-                    self.wait_until = time.time() + 30
+                    # each round of wrong codes makes the wait twice as long, so guessing gets nowhere
+                    self.wait_until = self.clock() + min(WAIT_FIRST * 2 ** self.rounds, WAIT_MOST)
+                    self.rounds += 1
                     with contextlib.suppress(OSError):
                         os.remove(SHELL_CODE)
                 raise Problem("That is not the code.")
+            self.rounds = 0
             token = secrets.token_urlsafe(32)
             known = sessions()
-            known[digest(token)] = {"paired": int(time.time()), **(who or {})}
+            known[digest(token)] = {"paired": int(self.clock()), **(who or {})}
             write_private(SESSIONS, json.dumps(known, indent=1))
             if from_shell:  # each code lets one browser in
                 with contextlib.suppress(OSError):
@@ -154,6 +255,16 @@ class Pairing:
                 self._new()
                 self.show_until = 0
             return token
+
+    def show(self):
+        """Put the code on the TV for a while. A wall that is set up is covered at most once in ten minutes."""
+        with self.lock:
+            now = self.clock()
+            if now < self.show_until:
+                return
+            if configured() and now < self.show_next:
+                raise Problem("The code was on the TV a few minutes ago. Wait a little, then ask again.")
+            self.show_until, self.show_next = now + SHOW_FOR, now + SHOW_EVERY
 
     def known(self, token):
         return bool(token) and digest(token) in sessions()  # read each time, so "unpair" works at once
@@ -217,18 +328,25 @@ def learn_shapes():
             subprocess.run([sys.executable, "-I", f"{HERE}/discover.py", "--shapes"], capture_output=True, timeout=300)
 
 
+SIBLINGS = {}  # update.py and debug.py, each loaded once (an upgrade restarts this server, so they cannot go stale)
+
+
+def sibling(name, file):
+    """A script that sits beside this one (scripts run isolated, so it cannot simply be imported)."""
+    if name not in SIBLINGS:
+        spec = importlib.util.spec_from_file_location(name, f"{HERE}/{file}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        SIBLINGS[name] = module
+    return SIBLINGS[name]
+
+
 def updater():
-    spec = importlib.util.spec_from_file_location("pi_view_update", f"{HERE}/update.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return sibling("pi_view_update", "update.py")
 
 
 def debugger():
-    spec = importlib.util.spec_from_file_location("pi_view_debug", f"{HERE}/debug.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return sibling("pi_view_debug", "debug.py")
 
 
 def number(version):
@@ -269,13 +387,21 @@ class Wall:
     def __init__(self):
         self.lock = threading.Lock()  # one change at a time
         self.cache = {}
+        self.cache_lock = threading.Lock()  # polls that arrive together must not all do the slow work
+        self.cache_locks = {}
 
     def cached(self, name, life, work):
         value, at = self.cache.get(name, (None, 0))
-        if time.time() - at > life:
-            value = work()
-            self.cache[name] = (value, time.time())
-        return value
+        if time.time() - at <= life:
+            return value
+        with self.cache_lock:
+            lock = self.cache_locks.setdefault(name, threading.Lock())
+        with lock:  # the first one does the work; the others wait for it and use what it found
+            value, at = self.cache.get(name, (None, 0))
+            if time.time() - at > life:
+                value = work()
+                self.cache[name] = (value, time.time())
+            return value
 
     # ---- reading
 
@@ -318,8 +444,9 @@ class Wall:
         with contextlib.suppress(OSError, ValueError), open("/sys/class/thermal/thermal_zone0/temp") as f:
             temp = round(int(f.read()) / 1000)
         drops = 0
-        with contextlib.suppress(OSError), open(f"{STATE}/drops.log") as f:
-            today = time.strftime("%F")
+        with contextlib.suppress(OSError), open(f"{STATE}/drops.log", "rb") as f:
+            today = time.strftime("%F").encode()
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 1048576))  # the end of it: a day is far less than that
             drops = sum(line.startswith(today) for line in f)
         up = updater()
 
@@ -387,8 +514,8 @@ class Wall:
     # ---- changing
 
     def connect(self, console, key):
-        console = re.sub(r"^https?://", "", str(console).strip()).strip("/")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", console):
+        console = re.sub(r"^https?://", "", str(console).strip(), flags=re.IGNORECASE).strip("/")
+        if not re.fullmatch(CONSOLE, console):
             raise Problem("Enter the address of UniFi Protect, such as 192.168.1.1.")
         key = str(key).strip()
         cfg = read_json(CONFIG, {})
@@ -401,22 +528,18 @@ class Wall:
             if console != cfg.get("console"):  # a saved key only ever goes to the address it was entered for
                 raise Problem("The address changed, so enter the API key again.")
             key = old_key
-        if not re.fullmatch(r"[\x21-\x7e]{8,200}", key):
+        if not re.fullmatch(KEY_CHARS, key):
             raise Problem("That does not look like an API key.")
-        write_private(KEY, key + "\n")
-        r = subprocess.run([sys.executable, "-I", f"{HERE}/discover.py", console], capture_output=True, text=True,
-                           timeout=300)
+        # The key is tried without being saved. Only once it has worked are the key and the address saved together, so a
+        # lookup that fails, runs out of time or is cut off never leaves a key beside an address it was not entered for.
+        try:
+            r = subprocess.run([sys.executable, "-I", f"{HERE}/discover.py", console], capture_output=True, text=True,
+                               timeout=LOOKUP_TIMEOUT, env=dict(os.environ, PI_VIEW_KEY=key))
+        except subprocess.TimeoutExpired:
+            raise Problem("UniFi Protect took too long to answer. Nothing was changed. Try again.")
         if r.returncode != 0 or not any(c["usable"] for c in self.cameras()):
-            if old_key:
-                write_private(KEY, old_key + "\n")
-            else:
-                with contextlib.suppress(OSError):
-                    os.remove(KEY)
-            if "HTTP 401" in r.stderr or "HTTP 403" in r.stderr:
-                raise Problem("UniFi Protect did not accept that API key.")
-            if "HTTP 0" in r.stderr:
-                raise Problem(f"Could not reach UniFi Protect at {console}.")
-            raise Problem("No cameras with streams were found there.")
+            raise Problem(lookup_message(r.stderr, console))
+        write_private(KEY, key + "\n")
         cfg["console"] = console
         write_private(CONFIG, json.dumps(cfg, indent=2))
 
@@ -517,11 +640,81 @@ class Wall:
         cfg["savedLayouts"] = [p for p in self.saved(cfg) if p is not found]
         write_private(CONFIG, json.dumps(cfg, indent=2))
 
+    # ---- backup and restore: the settings in one file, to put back on this Pi or a new one
+
+    def backup(self, with_key=False):
+        cfg = read_json(CONFIG, {})
+        timers = self.timers()
+        settings = {k: cfg[k] for k in BACKUP_KEYS if k in cfg}
+        if "savedLayouts" in settings:
+            settings["savedLayouts"] = self.saved(cfg)
+        out = {"pi-view-backup": 1, "made": time.strftime("%F %H:%M"), "version": updater().version_of(HERE),
+               "settings": settings, "tv": {k: timers[k] for k in ("enabled", "off", "on")}}
+        if with_key:
+            with contextlib.suppress(OSError), open(KEY) as f:
+                out["apiKey"] = f.read().strip()
+        try:
+            parse_backup(json.loads(json.dumps(out)))  # a file that this program writes is one it can read back
+        except Problem:
+            raise Problem("The settings on this Pi could not be put in a backup. Check config.json for a hand edit.")
+        return out
+
+    def restore_check(self, data):
+        """What a backup would change, as the page shows it, without changing anything."""
+        b = parse_backup(data)
+        s, tv = b["settings"], b["tv"]
+        cams = [c for c in s.get("cameras", []) if c]
+        same = "console" not in s or s["console"] == read_json(CONFIG, {}).get("console")
+        return {"made": b["made"], "version": b["version"], "console": s.get("console", ""),
+                "wall": {"tiles": LAYOUT_TILES.get(s.get("layout"), 0), "cameras": len(set(cams)),
+                         "fit": len(set(s.get("fit", [])) & set(cams))},
+                "saved": [p["name"] for p in s.get("savedLayouts", [])],
+                "tv": {**tv, "stopCameras": s.get("stopWhenTvOff") is True},
+                "key": "in the file" if b["key"] else "kept" if same and os.path.exists(KEY) else "missing"}
+
+    def restore(self, data):
+        b = parse_backup(data)
+        s, new_key = b["settings"], b["key"]
+        cfg = read_json(CONFIG, {})
+        old_console = cfg.get("console")
+        for k in BACKUP_KEYS:
+            if k in s:
+                cfg[k] = s[k]
+            elif k not in KEEP_IF_ABSENT:
+                cfg.pop(k, None)
+        write_private(CONFIG, json.dumps(cfg, indent=2))
+        if "console" in s and s["console"] != old_console:  # the saved key and stream addresses belong to the old console
+            for path in (KEY, STREAMS):
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+        if new_key:
+            write_private(KEY, new_key + "\n")
+        self.tv(b["tv"]["enabled"], b["tv"]["off"], b["tv"]["on"], s.get("stopWhenTvOff") is True)
+        out = {"restarted": False, "needKey": not os.path.exists(KEY), "lookupError": "", "missing": []}
+        if cfg.get("console") and os.path.exists(KEY) and (new_key or not os.path.exists(STREAMS)):
+            try:
+                r = subprocess.run([sys.executable, "-I", f"{HERE}/discover.py", cfg["console"]], capture_output=True,
+                                   text=True, timeout=LOOKUP_TIMEOUT)
+                if r.returncode != 0:
+                    out["lookupError"] = lookup_message(r.stderr, cfg["console"])
+            except subprocess.TimeoutExpired:
+                out["lookupError"] = "UniFi Protect took too long to answer."
+        if configured() and not out["lookupError"] and str(cfg.get("layout")) in LAYOUT_TILES:
+            usable = {c["name"] for c in self.cameras() if c["usable"]}
+            wanted = [str(t) for t in cfg.get("cameras") or []]
+            out["missing"] = list(dict.fromkeys(t for t in wanted if t and t not in usable))
+            tiles = [t if t in usable else "" for t in wanted]
+            if any(tiles):  # a camera that is gone leaves its tile empty
+                self.apply(str(cfg["layout"]), padded(tiles, LAYOUT_TILES[str(cfg["layout"])]),
+                           sorted({str(n) for n in cfg.get("fit") or []} & usable))
+                out["restarted"] = True
+        return out
+
     def tv(self, enabled, off, on, stop=False):
         timers = ("pi-view-tv-off.timer", "pi-view-tv-on.timer")
         if enabled:
             for value in (off, on):
-                if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(value)):
+                if not re.fullmatch(TIME, str(value)):
                     raise Problem("Times look like 22:00.")
             if off == on:
                 raise Problem("The off and on times are the same.")
@@ -540,14 +733,16 @@ class Wall:
                     f.write(text)
         systemctl("daemon-reload")
         if enabled:
-            systemctl("enable", *timers)
-            systemctl("restart", *timers)
+            if systemctl("enable", *timers).returncode or systemctl("restart", *timers).returncode:
+                raise Problem("The times were saved, but the timers did not start. Run pi-view status on the Pi.")
         else:
             systemctl("disable", "--now", *timers)
             if os.path.exists(f"{STATE}/tv-off"):  # do not leave the TV dark with nothing to wake it
                 subprocess.run([sys.executable, "-I", f"{HERE}/tv.py", "on"], capture_output=True, timeout=120)
 
     def auto_restart(self, enabled):
+        if not isinstance(enabled, bool):
+            raise Problem("Say on or off.")
         cfg = read_json(CONFIG, {})
         cfg["autoRestart"] = bool(enabled)
         write_private(CONFIG, json.dumps(cfg, indent=2))
@@ -573,6 +768,8 @@ class Wall:
 
     def upgrade(self, rollback):
         """Run the updater on its own, because it restarts this web server."""
+        if systemctl("is-active", "pi-view-update.service").stdout.strip() in ("active", "activating"):
+            raise Problem("An upgrade is already running.")
         os.makedirs(STATE, mode=0o700, exist_ok=True)
         log = f"{STATE}/update.log"
         open(log, "w").close()
@@ -606,6 +803,7 @@ def browser_name(agent):
 class Handler(BaseHTTPRequestHandler):
     server_version = "pi-view"
     sys_version = ""
+    timeout = 15  # seconds a connection may sit without sending, so idle or half-sent requests cannot pile up
     pairing: Pairing
     wall: Wall
 
@@ -635,6 +833,13 @@ class Handler(BaseHTTPRequestHandler):
         return self.pairing.known(m.group(1) if m else None)
 
     def do_GET(self):
+        try:
+            self.get()
+        except Exception as e:
+            print(f"{self.path.split('?')[0]}: {type(e).__name__}", file=sys.stderr)
+            self.reply(500, {"error": "Something went wrong on the Pi."})
+
+    def get(self):
         if self.path == "/":
             with open(f"{HERE}/web/index.html", "rb") as f:
                 return self.reply(200, f.read(), "text/html; charset=utf-8")
@@ -648,6 +853,15 @@ class Handler(BaseHTTPRequestHandler):
             if not self.paired():
                 return self.reply(200, {"paired": False})
             return self.reply(200, {"paired": True, **self.wall.state()})
+        m = re.fullmatch(r"/api/backup(\?key=1)?", self.path)
+        if m:
+            if not self.paired():
+                return self.reply(401, {"error": "Pair this browser first."})
+            try:
+                data = json.dumps(self.wall.backup(bool(m.group(1))), indent=2).encode()
+            except Problem as e:
+                return self.reply(400, {"error": str(e)})
+            return self.reply(200, data, "application/json", attach=f"pi-view-backup-{time.strftime('%F')}.json")
         m = re.fullmatch(r"/api/debug/(pi-view-debug-[a-z0-9-]+\.zip)(\?names=0)?", self.path)
         if m:
             if not self.paired():
@@ -670,20 +884,20 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and origin.split("//", 1)[-1] != self.headers.get("Host"):
             return self.reply(403, {"error": "wrong origin"})
-        if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+        if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
             return self.reply(415, {"error": "send JSON"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= length <= 65536:
+            if not 0 <= length <= 262144:
                 return self.reply(413, {"error": "too large"})
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deeply to read
             return self.reply(400, {"error": "bad request"})
         try:
             if self.path == "/api/show-code":
-                self.pairing.show_until = time.time() + SHOW_FOR
+                self.pairing.show()
                 return self.reply(200, {})
             if self.path == "/api/pair":
                 who = {"from": self.client_address[0], "browser": browser_name(self.headers.get("User-Agent", ""))}
@@ -700,6 +914,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/layout-delete": lambda: self.wall.delete_layout(body.get("name")),
                 "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", ""),
                                                 bool(body.get("stopCameras"))),
+                "/api/restore-check": lambda: self.wall.restore_check(body.get("backup")),
+                "/api/restore": lambda: self.wall.restore(body.get("backup")),
                 "/api/auto-restart": lambda: self.wall.auto_restart(body.get("enabled")),
                 "/api/debug-bundle": self.wall.debug_bundle,
                 "/api/restart": self.wall.restart,
@@ -745,6 +961,58 @@ def command(args):
         except Problem as e:
             sys.exit(str(e))
         print(f"Switched to {done['name']}.")
+        if done["missing"]:
+            print(f"Not in UniFi Protect now, so those tiles are empty: {', '.join(done['missing'])}")
+    elif args and args[0] == "backup":
+        rest = [a for a in args[1:] if a != "--with-key"]
+        if len(rest) > 1 or any(a.startswith("-") for a in rest):
+            sys.exit(__doc__)
+        path = os.path.abspath(rest[0] if rest else f"pi-view-backup-{time.strftime('%F')}.json")
+        try:
+            data = Wall().backup("--with-key" in args)
+        except Problem as e:
+            sys.exit(str(e))
+        write_private(path, json.dumps(data, indent=2) + "\n")
+        print(f"Saved {path}")
+        print("The UniFi API key is in the file: keep it private." if "apiKey" in data
+              else "The UniFi API key is not in the file. Add --with-key to include it.")
+    elif args and args[0] == "restore":
+        rest = [a for a in args[1:] if a != "--yes"]
+        if len(rest) != 1 or rest[0].startswith("-"):
+            sys.exit(__doc__)
+        try:
+            if os.path.getsize(rest[0]) > BACKUP_MAX:
+                raise ValueError
+            with open(rest[0]) as f:
+                data = json.load(f)
+            wall = Wall()
+            about = wall.restore_check(data)
+        except (OSError, ValueError):
+            sys.exit("Could not read that file as a pi-view backup.")
+        except Problem as e:
+            sys.exit(str(e))
+        tv = about["tv"]
+        print(f"Backup made {about['made'] or '?'} by pi-view {about['version'] or '?'}")
+        print(f"  Wall:           {about['wall']['tiles']} tiles, {about['wall']['cameras']} cameras, {about['wall']['fit']} on Fit")
+        print(f"  Saved layouts:  {', '.join(about['saved']) or 'none'}")
+        print("  TV:             " + (f"off {tv['off']}, on {tv['on']}" if tv["enabled"] else "no schedule")
+              + (", cameras stop while off" if tv["stopCameras"] else ""))
+        print("  UniFi API key:  " + {"in the file": "in the file", "kept": "not in the file; the one here stays",
+                                      "missing": "not in the file; you will be asked for it"}[about["key"]])
+        if "--yes" not in args:
+            if not sys.stdin.isatty():
+                sys.exit("This replaces the settings here and restarts the wall. Add --yes to go ahead.")
+            if input("Replace the settings here and restart the wall? [y/N] ").strip().lower() != "y":
+                sys.exit("Nothing was changed.")
+        try:
+            done = wall.restore(data)
+        except Problem as e:
+            sys.exit(str(e))
+        print("Restored." + (" The wall is restarting." if done["restarted"] else ""))
+        if done["lookupError"]:
+            print(f"The camera lookup did not work: {done['lookupError']} Fix it on the web page.")
+        elif done["needKey"]:
+            print("Enter the UniFi API key on the web page (pi-view code gives a code to pair a browser).")
         if done["missing"]:
             print(f"Not in UniFi Protect now, so those tiles are empty: {', '.join(done['missing'])}")
     elif args == ["pairings"]:

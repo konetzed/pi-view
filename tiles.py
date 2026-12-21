@@ -74,12 +74,32 @@ else:  # a plain grid of any size
     BIG = [False] * len(SPOTS)
 if len(NAMES) > len(SPOTS):
     sys.exit(f"config.json lists {len(NAMES)} cameras for {len(SPOTS)} tiles")
-TILES = [(n, spot, big) for n, spot, big in zip(NAMES, SPOTS, BIG) if n]
+
+
+def streams_known():
+    """The names of the cameras that have a stream in streams.json, or None if that file cannot be read yet."""
+    try:
+        with open(STREAMS) as f:
+            return {str(c.get("name", "")).strip() for c in json.load(f)["cameras"] if c.get("streams")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+HAVE = streams_known()
+# A camera that has no stream (it was offline when the cameras were last found) leaves its tile empty. It must never
+# stop the other tiles from starting, and so never stop the wall.
+SKIPPED = [n for n in NAMES if n and HAVE is not None and n not in HAVE]
+TILES = [(n, spot, big) for n, spot, big in zip(NAMES, SPOTS, BIG) if n and n not in SKIPPED]
 ORDER = [n for n, _, _ in TILES]
 RECTS = [spot for _, spot, _ in TILES]
 MEDIUM = [big for _, _, big in TILES]
 if not ORDER:  # not set up yet: the service has nothing to do, which is not a failure
-    sys.exit(0 if sys.argv[1:2] == ["run"] else "no cameras chosen yet: open the web page")
+    reason = ("none of the chosen cameras has a stream: open the web page and find the cameras again" if SKIPPED
+              else "no cameras chosen yet: open the web page")
+    if sys.argv[1:2] == ["run"]:
+        print(reason, file=sys.stderr, flush=True)
+        sys.exit(0)
+    sys.exit(reason)
 DEFAULT_VARIANT = "rtsps+zc"  # encrypted stream, zero-copy decode
 os.makedirs(DIR, mode=0o700, exist_ok=True)
 
@@ -90,6 +110,12 @@ def debug():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def send(pid, sig):
+    """Signal a process that may have ended a moment ago (which is not an error)."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, sig)
 
 
 def alive(pid):
@@ -191,11 +217,15 @@ def launch(i, quality, hwdec, env, by_name):
 
 
 def setup():
-    data = json.load(open(STREAMS))
-    by_name = {c["name"].strip(): c for c in data["cameras"]}
-    missing = [n for n in ORDER if not by_name.get(n, {}).get("streams")]
+    with open(STREAMS) as f:
+        data = json.load(f)
+    by_name = {c["name"].strip(): c for c in data["cameras"] if c.get("streams")}
+    missing = [n for n in ORDER if n not in by_name]  # streams.json changed since this program started
     if missing:
         sys.exit("no stream for: %s (check the names in config.json, or run discover.py again)" % ", ".join(missing))
+    if SKIPPED:
+        print("no stream for: %s; those tiles stay empty until the cameras are found again" % ", ".join(SKIPPED),
+              file=sys.stderr, flush=True)
     os.makedirs(LOGS, mode=0o700, exist_ok=True)
     os.makedirs(IPC, mode=0o700, exist_ok=True)
     env = dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=wayland_display())
@@ -259,6 +289,11 @@ def shutting_down():
 
 WATCH_PID = f"{DIR}/watch.pid"
 DROPS = f"{DIR}/drops.log"
+TV_LOG = f"{DIR}/tv.log"
+# A player's log only grows while that player runs (mpv empties it when it starts), and the other logs only grow.
+LOG_MAX = int(os.environ.get("PI_VIEW_LOG_MAX", 50 * 1024 * 1024))  # bytes: a player is restarted when its log is this big
+TEXT_MAX = int(os.environ.get("PI_VIEW_TEXT_MAX", 5 * 1024 * 1024))  # bytes: the drop, sample and TV logs are cut to a fifth
+TRIM_EVERY = float(os.environ.get("PI_VIEW_TRIM_EVERY", 600))  # seconds between looks at how big the logs are
 TV_OFF = f"{DIR}/tv-off"  # exists while tv.py has put the TV in standby
 
 
@@ -333,6 +368,30 @@ class Notes:
                  bundle)
 
 
+def trim(path):
+    """Cut a log that has grown past TEXT_MAX down to its newest fifth, in whole lines. Whoever writes to it opens it
+    each time, so putting a new file in its place is safe."""
+    keep = TEXT_MAX // 5
+    try:
+        if os.path.getsize(path) <= TEXT_MAX:
+            return
+        with open(path, "rb") as f:
+            f.seek(-keep, os.SEEK_END)
+            data = f.read().split(b"\n", 1)[-1]
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def log_size(i):
+    try:
+        return os.path.getsize(f"{LOGS}/t{i + 1}.log")
+    except OSError:
+        return 0
+
+
 def stop_when_off():
     """True if the settings say the cameras should be stopped while the TV is off (read each time: the page changes it)."""
     try:
@@ -366,6 +425,7 @@ def watch(quality, hwdec):
     gone = {}                     # tile -> when its player was first seen gone
     notes = Notes()               # decoder crashes and mass stalls: saves a bundle, and may restart the Pi
     asleep = False                # the TV is off and the settings say to stop the cameras meanwhile
+    next_trim = 0.0               # when to look at how big the logs have grown
     while True:
         want_sleep = os.path.exists(TV_OFF) and stop_when_off()
         if want_sleep and not asleep:
@@ -398,6 +458,16 @@ def watch(quality, hwdec):
             continue
         now = time.time()
         changed = False
+        if now >= next_trim:
+            next_trim = now + TRIM_EVERY
+            for path in (DROPS, SAMPLES, TV_LOG):
+                trim(path)
+            for i, pid in enumerate(pids):  # one player at a time: a player that starts again starts its log again
+                if i not in pending and i not in term_at and alive(pid) and log_size(i) > LOG_MAX:
+                    print(f"tile {i + 1}: its player's log is {log_size(i) // 1048576} MB, so the player is restarted", flush=True)
+                    send(pid, signal.SIGTERM)
+                    term_at[i] = now
+                    break
         for i, pid in enumerate(pids):
             if i in pending:
                 continue
@@ -406,7 +476,7 @@ def watch(quality, hwdec):
                     fails[i] = 0  # it has stayed up for two minutes: forget earlier failures
                 if i in term_at:
                     if now - term_at[i] > 5:  # ignored SIGTERM: force it
-                        os.kill(pid, signal.SIGKILL)
+                        send(pid, signal.SIGKILL)
                         term_at[i] = float("inf")
                 elif os.path.exists(TV_OFF):
                     moved_at[i] = now  # TV is off on purpose: no stall checks, and a fresh grace period when it wakes
@@ -420,7 +490,7 @@ def watch(quality, hwdec):
                         idle = now - max(moved_at.get(i, 0), last_start.get(i, 0))
                         with open(DROPS, "a") as f:
                             f.write(f"{time.strftime('%F %T')} tile {i + 1} {ORDER[i]} STALLED (no video progress for {idle:.0f}s); stopping player\n")
-                        os.kill(pid, signal.SIGTERM)
+                        send(pid, signal.SIGTERM)
                         term_at[i] = now
                         notes.stalled(now, i)
                 continue
@@ -582,22 +652,29 @@ def health():
 
 
 def ipc_get(i, prop):
+    """One property of tile i's player, or None if it does not answer (including when it closes without answering)."""
+    s = None
     try:
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(2)
         s.connect(f"{IPC}/t{i}.sock")
         s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 7}) + "\n").encode())
-        buf = b""
-        while True:
-            buf += s.recv(4096)
+        buf, until = b"", time.time() + 3
+        while time.time() < until:
+            chunk = s.recv(4096)
+            if not chunk:  # the player closed the socket: it is not going to answer
+                return None
+            buf += chunk
             for line in buf.split(b"\n"):
                 if line.startswith(b"{") and b'"request_id"' in line:
                     r = json.loads(line)
                     return r.get("data") if r.get("error") == "success" else None
+        return None
     except Exception:
         return None
     finally:
-        s.close()
+        if s:
+            s.close()
 
 
 def cpu_sample():

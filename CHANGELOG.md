@@ -2,6 +2,15 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.7
+- Backup and restore: save the settings to a file and put them back, on this Pi or a new one (step 5 on the page, or pi-view backup and pi-view restore)
+- A camera that was offline when the cameras were found no longer stops the wall from starting: its tile stays empty
+- Fixed a hang when a player closed its control socket without answering
+- The Pi restarts after a decoder crash even when a debug bundle cannot be made, and bundles now hide more (an address at the end of a sentence, the console's name, the user name, a MAC without colons, the serial number)
+- The setup screen cannot keep covering the wall, wrong pairing codes cost a longer wait each time, and the page lets go of idle connections
+- A new API key is saved only after UniFi Protect accepts it, and only together with its address
+- Big player logs are emptied by restarting that player, and the other logs are cut down when they grow large
+
 ## 0.3.6
 - An icon (a camera lens on a TV) in the browser tab and beside the page title, and the title links to the project on GitHub
 

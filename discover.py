@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Edward Konetzko (konetzed)
 """Discover UniFi Protect cameras and their RTSP stream URLs. Read-only (GET only).
 
-Reads the API key from ~/.config/pi-view/api-key, never prints it, and masks stream
+Reads the API key from ~/.config/pi-view/api-key (or PI_VIEW_KEY, for one not saved yet), never prints it, and masks stream
 paths in the output. Full URLs go to ~/.config/pi-view/streams.json (mode 600).
 Requests are spaced out and 429 replies are retried with a back-off, because the
 console rate-limits a burst of per-camera lookups.
@@ -34,8 +34,11 @@ else:
 BASE = f"https://{HOST}/proxy/protect/integration/v1"
 PAUSE = 1.5  # seconds between per-camera requests
 
-with open(KEY_FILE) as f:
-    KEY = f.read().strip()
+# A key that is being tried for the first time comes in the environment, so that it is saved only once it has worked.
+KEY = os.environ.get("PI_VIEW_KEY", "").strip()
+if not KEY:
+    with open(KEY_FILE) as f:
+        KEY = f.read().strip()
 
 # The console uses a self-signed certificate; this is a LAN-only call to a fixed address.
 CTX = ssl.create_default_context()
@@ -55,7 +58,10 @@ def get(path, raw=False):
                 return r.status, r.read() if raw else json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 429 and attempt < 4:
-                wait = int(e.headers.get("Retry-After", delay))
+                try:
+                    wait = min(int(e.headers.get("Retry-After", delay)), 120)
+                except ValueError:
+                    wait = delay
                 print(f"  (429 on {path.split('/')[-1]}, waiting {wait}s)", file=sys.stderr)
                 time.sleep(wait)
                 delay *= 2
@@ -92,10 +98,12 @@ def size_of(camera_id):
 
 
 def save(document):
-    fd = os.open(OUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)  # also when the file already existed with wider permissions
+    tmp = OUT_FILE + ".tmp"  # written beside the file and moved into place, so a power cut cannot leave half a file
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(document, f, indent=1)
+    os.replace(tmp, OUT_FILE)
 
 
 def plain_url(url):
@@ -126,6 +134,17 @@ status, cams = get("/cameras")
 if status != 200 or not isinstance(cams, list):
     sys.exit(f"camera list failed: HTTP {status}")
 
+previous = {}  # what was found for this same console before, for a camera that is offline now
+try:
+    with open(OUT_FILE) as f:
+        earlier = json.load(f)
+    if earlier.get("host") == HOST:
+        previous = {c["id"]: c for c in earlier["cameras"] if c.get("streams")}
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    pass
+
+# a camera that has no id, or no text for a name, is not one that can be used
+cams = [c for c in cams if isinstance(c, dict) and c.get("id") and isinstance(c.get("name") or "Camera", str)]
 cams = sorted(cams, key=lambda c: (c.get("name") or "").lower())
 result = []
 print(f"{len(cams)} cameras on the console\n")
@@ -151,9 +170,16 @@ for c in cams:
                 entry["size"] = size
         else:
             qualities = [f"lookup failed (HTTP {code})"]
+    if not entry["streams"] and c["id"] in previous:  # offline now: keep what was known, so the wall can still start
+        entry["streams"] = previous[c["id"]]["streams"]
+        if previous[c["id"]].get("size"):
+            entry["size"] = previous[c["id"]]["size"]
+        qualities = ["kept from before"]
     result.append(entry)
     print(f"{name[:25]:<26} {state:<13} {','.join(qualities) or 'none':<18} {shown}")
 
-save({"host": HOST, "cameras": result})
 ok = sum(1 for e in result if e["streams"])
+if ok == 0:  # leave what was saved as it was
+    sys.exit("no cameras with streams were found")
+save({"host": HOST, "cameras": result})
 print(f"\nwrote {OUT_FILE} (mode 600): {ok} cameras with at least one stream")

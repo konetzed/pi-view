@@ -137,6 +137,75 @@ open("{self.home}/sudo.calls", "a").write(" ".join(sys.argv[1:]) + "\\n")''')
         with self.assertRaises(RuntimeError):
             self.d.build("a test")
 
+    def cameras(self, names, tiles=None):
+        """Replace the cameras with ones of these names, all on the wall (tiles in the order given, or as told)."""
+        conf = f"{self.home}/.config/pi-view"
+        cams = [{"name": n, "streams": {"low": f"rtsp://192.0.2.77:7447/Token{i}Token{i}{i}"}} for i, n in enumerate(names)]
+        put(f"{conf}/streams.json", json.dumps({"cameras": cams}))
+        put(f"{conf}/config.json", json.dumps({"layout": "4", "cameras": tiles or list(names)}))
+
+    def test_a_camera_whose_name_is_a_label_does_not_stop_the_bundle(self):
+        for names in (["cam1", "cam2"], ["cam2", "cam1"], ["1", "2"], ["Front", "cam"], ["a", "Driveway"]):
+            self.cameras(names)
+            path, files = self.bundle()
+            self.assertTrue(os.path.exists(path), names)
+            self.assertIn(f"cam1 | tile 1 | {names[0]} |", files["cameras.txt"])
+        # each name is replaced once, so two cameras with each other's labels for names are not mixed up
+        self.cameras(["cam2", "cam1"])
+        self.assertEqual(self.d.Mask(self.home).text("cam1 and cam2"), "cam2 and cam1")
+        self.cameras(["a", "Driveway"])
+        m = self.d.Mask(self.home)
+        self.assertEqual(m.text("banana a Driveway"), "banana cam1 cam2")  # whole words only
+        self.assertEqual(m.leaks("banana cam1 cam2"), [])
+        self.assertEqual(m.leaks("a Driveway"), ["the name of cam1", "the name of cam2"])
+
+    def test_stray_punctuation_in_a_log_does_not_stop_the_bundle(self):
+        self.write_kernel(["[   60.000000] odd :// text and ftp:/ no"])
+        self.assertTrue(os.path.exists(self.bundle()[0]))
+
+    def test_more_of_what_identifies_an_installation_is_hidden(self):
+        put(f"{self.home}/.config/pi-view/config.json",
+            json.dumps({"console": "protect.example.lan", "layout": "4", "cameras": ["Driveway", "Front door"]}))
+        user = os.path.basename(self.home)
+        m = self.d.Mask(self.home)
+        for text in ("my address is 192.0.2.50.", "192.0.2.50.lan", "50.2.0.192.in-addr.arpa", "to 192.0.2.50, 192.0.2.51",
+                     "Failed to resolve hostname protect.example.lan", "Protect.Example.LAN:443",
+                     f"{user} : TTY=pts/0 ; PWD=/ ; COMMAND=/bin/ls", f"session opened by {user}(uid=1000)",
+                     "DCA632AABBCC", "dca6.32aa.bbcc", "SerialNumber: 10000000abcdef12", "Serial : 10000000abcdef12"):
+            out = m.text(text)
+            self.assertEqual(m.leaks(out), [], text)
+            for bit in ("192.0.2.5", "protect.example", "DCA632", "dca6.32", "10000000abcdef12", f"{user} :", f"{user}("):
+                self.assertNotIn(bit, out, text)
+        self.assertEqual(m.leaks("resolve protect.example.lan"), ["the console's name"])
+        # what looks like these but is not stays as it is
+        text = "libavcodec 61.19.101 version 1.2.3.4.5 at 2026-12-20 13:00:01 pi-view and Raspberry Pi 4"
+        self.assertEqual(m.text(text), text)
+
+    def test_a_camera_name_with_a_bar_is_still_left_out(self):
+        self.cameras(["Front | Door", "Driveway"])
+        path, files = self.bundle(names=False)
+        self.assertNotIn("Door", "\n".join(files.values()))
+        self.assertIn("cam1 | tile 1 | (left out) | ", files["cameras.txt"])
+        put(f"{self.home}/.config/pi-view/config.json", json.dumps({"layout": "4", "cameras": ["Driveway"]}))
+        path, files = self.bundle(names=False)
+        self.assertNotIn("Door", "\n".join(files.values()))  # one that is not on the wall, as well
+
+    def test_the_end_of_a_huge_log_is_read_without_reading_all_of_it(self):
+        path = f"{self.home}/big.log"
+        chatter = "[ 1.1][v][ipc_3] Client connected\n"
+        put(path, "".join(f"real {i}\n" for i in range(300)) + chatter * 300000)
+        started = time.time()
+        out = self.d.tail(path, 5, self.d.CHATTER)
+        self.assertEqual(out, "".join(f"real {i}\n" for i in range(295, 300)))
+        self.assertEqual(self.d.tail(path, 5), chatter * 5)
+        self.assertLess(time.time() - started, 5)
+        self.assertEqual(self.d.tail(path, 5, self.d.CHATTER, most=1 << 20), "(empty)\n")  # gave up looking, did not hang
+        put(path, "no newline at the end")
+        self.assertEqual(self.d.tail(path, 5), "no newline at the end\n")
+        put(path, "")
+        self.assertEqual(self.d.tail(path, 5), "(empty)\n")
+        self.assertEqual(self.d.tail(f"{self.home}/nothing", 5), "(not there)\n")
+
     def test_only_the_newest_bundles_are_kept(self):
         os.makedirs(self.d.REPORTS, exist_ok=True)
         for i in range(self.d.KEEP_BUNDLES + 3):
@@ -162,6 +231,10 @@ open("{self.home}/sudo.calls", "a").write(" ".join(sys.argv[1:]) + "\\n")''')
         self.assertIsNone(c([(1, "bcm2835-codec: Mutex fail")]))  # once is not enough
         self.assertIsNone(c([(1, "Oops: wifi driver"), (2, "brcmfmac: something")]))  # not the decoder
         self.assertIsNone(c([(1, "usb 1-1: new high-speed USB device")]))
+        # a whole boot log names the video drivers, so an unrelated warning in it is not a decoder crash
+        boot = [(3.0, "v4l2: registered as /dev/video10"), (4.0, "vc_sm_cma: loaded"), (60.0, "brcmfmac: Call trace:")]
+        self.assertIsNone(c(boot))
+        self.assertEqual(c(boot + [(61.0, "pc : vchiq_something [vchiq]")])[0], "decoder-crash")
 
     def test_each_kernel_message_is_looked_at_once(self):
         self.write_kernel([f"[   {50 + i}.000000] bcm2835-codec bcm2835-codec: Mutex fail" for i in range(1, 4)])
@@ -201,6 +274,14 @@ open("{self.home}/sudo.calls", "a").write(" ".join(sys.argv[1:]) + "\\n")''')
         self.assertEqual((action, len(restarted)), ("restarted", 1))
         self.assertEqual(problems[-1]["action"], "restarted")
         self.assertTrue(os.path.exists(f"{self.d.REPORTS}/{problems[-1]['bundle']}"))  # saved before the restart
+
+    def test_a_dead_wall_is_restarted_even_when_no_bundle_can_be_made(self):
+        def refuse(*args, **kw):
+            raise RuntimeError("it would give something away")
+        self.d.build = refuse
+        action, restarted, problems = self.react(0)
+        self.assertEqual((action, len(restarted)), ("restarted", 1))
+        self.assertEqual((problems[-1]["action"], problems[-1]["bundle"]), ("restarted", None))
 
     def test_a_working_wall_is_left_alone(self):
         self.assertEqual(self.react(5)[:2], ("kept", []))

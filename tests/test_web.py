@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -19,7 +20,7 @@ STREAM = "rtsp://192.0.2.1:7447/secretstreamtoken"
 FAKE_DISCOVER = f"""
 import json, os, sys
 conf = os.environ["HOME"] + "/.config/pi-view"
-if open(conf + "/api-key").read().strip() != "good-test-key":
+if (os.environ.get("PI_VIEW_KEY") or open(conf + "/api-key").read()).strip() != "good-test-key":
     sys.exit("camera list failed: HTTP 401")
 cameras = [{{"name": n, "streams": {{"low": "{STREAM}"}}}} for n in ("Front door", "Driveway", "<b>odd</b>")]
 cameras.append({{"name": "Unplugged", "streams": {{}}}})
@@ -305,6 +306,129 @@ class Web(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("Too many", text)
 
+    def pairing_driver(self, body):
+        """Run body with a Pairing whose clock is t[0], in the test's own home, and return the dict it fills in as out."""
+        driver = textwrap.dedent("""
+            import json, sys
+            sys.path.insert(0, sys.argv[1])
+            import web
+            t = [1000.0]
+            p = web.Pairing()
+            p.clock = lambda: t[0]
+            out = {}
+            def says(call, *args):
+                try:
+                    call(*args)
+                    return ""
+                except web.Problem as e:
+                    return str(e)
+            def wrong_five_times():
+                for _ in range(5):
+                    says(p.pair, "000000" if p.current() != "000000" else "000001")
+        """) + textwrap.dedent(body) + "\nprint(json.dumps(out))"
+        r = subprocess.run([sys.executable, "-c", driver, REPO], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_each_round_of_wrong_codes_makes_the_wait_twice_as_long(self):
+        out = self.pairing_driver("""
+            waits = []
+            for _ in range(8):  # eight rounds of guessing, each as soon as it is allowed
+                wrong_five_times()
+                waits.append(round(p.wait_until - t[0]))
+                t[0] = p.wait_until + 0.5
+            out["waits"] = waits
+            wrong_five_times()
+            out["said"] = says(p.pair, p.current())  # even the right code is refused during the wait
+            t[0] = p.wait_until + 0.5
+            out["worked"] = bool(p.pair(p.current()))
+            wrong_five_times()
+            out["after_success"] = round(p.wait_until - t[0])
+        """)
+        self.assertEqual(out["waits"], [30, 60, 120, 240, 480, 960, 1920, 3600])  # and never more than an hour
+        self.assertRegex(out["said"], r"Too many wrong codes\. Wait \d+ (seconds|minutes), then use the new code on the TV\.")
+        self.assertTrue(out["worked"])
+        self.assertEqual(out["after_success"], 30)  # a right code starts the count again
+
+    def test_the_setup_screen_cannot_keep_covering_a_wall_that_is_set_up(self):
+        self.pair()
+        self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})
+        self.ask("/api/layout", {"layout": "4", "tiles": ["Front door", "Driveway", "", ""]})
+        out = self.pairing_driver("""
+            out["first"] = says(p.show)
+            out["still_on"] = says(p.show)  # asking again while it is showing changes nothing
+            until = p.show_until
+            t[0] += web.SHOW_FOR + 1
+            out["unchanged"] = p.show_until == until
+            out["too_soon"] = says(p.show)
+            t[0] += web.SHOW_EVERY
+            out["later"] = says(p.show)
+        """)
+        self.assertEqual((out["first"], out["still_on"], out["later"]), ("", "", ""))
+        self.assertTrue(out["unchanged"])
+        self.assertIn("a few minutes ago", out["too_soon"])
+        self.assertEqual(self.ask("/api/show-code", {})[0], 200)
+        self.assertEqual(self.ask("/api/show-code", {})[0], 200)  # still inside the first showing
+
+    def test_a_wall_that_is_not_set_up_always_shows_its_code_on_request(self):
+        out = self.pairing_driver("""
+            out["says"] = [says(p.show), (t.__setitem__(0, t[0] + web.SHOW_FOR + 1), says(p.show))[1]]
+        """)
+        self.assertEqual(out["says"], ["", ""])
+
+    def test_idle_and_half_sent_requests_are_let_go(self):
+        quiet = socket.create_connection(("127.0.0.1", self.port))
+        half = socket.create_connection(("127.0.0.1", self.port))
+        half.sendall(b"POST /api/pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{")
+        for conn in (quiet, half):
+            conn.settimeout(25)
+        started = time.time()
+        for conn in (quiet, half):
+            try:
+                data = conn.recv(100)  # b"" is the server closing the connection
+            except TimeoutError:
+                self.fail("the server kept an idle connection open")
+            self.assertNotIn(b"200", data)
+            conn.close()
+        self.assertLess(time.time() - started, 22)
+        self.assertEqual(self.ask("/api/state")[0], 200)  # and the page is still there
+
+    def test_odd_requests_get_an_answer_and_do_not_break_the_page(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("POST", "/api/pair", "[" * 60000, {"Content-Type": "application/json"})
+        self.assertEqual(conn.getresponse().status, 400)  # nested too deeply to read
+        conn.close()
+        status, text = self.ask("/api/pair", {"code": "000000"}, {"Content-Type": "APPLICATION/JSON; charset=utf-8"})
+        self.assertEqual((status, "not the code" in text), (400, True))  # not refused as the wrong kind of request
+        self.pair()
+        self.assertEqual(self.ask("/api/auto-restart", {"enabled": "false"})[0], 400)  # not turned on by the word false
+        self.assertEqual(json.loads(self.ask("/api/state")[1])["autoRestart"]["enabled"], True)
+        self.assertEqual(self.ask("/api/connect", {"console": "HTTPS://192.0.2.1/", "key": "good-test-key"})[0], 200)
+        with open(f"{self.home}/updating", "w") as f:
+            f.write("active\n")
+        os.makedirs(f"{self.home}/.local/state/pi-view", exist_ok=True)
+        with open(f"{self.home}/.local/state/pi-view/update.log", "w") as f:
+            f.write("an upgrade is half way")
+        status, text = self.ask("/api/upgrade", {})
+        self.assertEqual((status, "already running" in text), (400, True))
+        self.assertEqual(self.read(".local/state/pi-view/update.log"), "an upgrade is half way")  # not emptied
+
+    def test_a_lookup_that_runs_out_of_time_leaves_the_key_and_address_as_they_were(self):
+        self.pair()
+        self.assertEqual(self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})[0], 200)
+        with open(f"{self.app}/discover.py", "w") as f:  # a console that does not answer in time
+            f.write("import time\ntime.sleep(60)\n")
+        driver = ("import sys; sys.path.insert(0, sys.argv[1]); import web\n"
+                  "try:\n    web.Wall().connect('192.0.2.99', 'second-test-key')\nexcept web.Problem as e:\n    print(e)\n")
+        r = subprocess.run([sys.executable, "-c", driver, self.app], env=dict(self.env, PI_VIEW_LOOKUP_TIMEOUT="2"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn("took too long", r.stdout, r.stderr)
+        self.assertEqual(self.read(".config/pi-view/api-key").strip(), "good-test-key")
+        self.assertEqual(self.config()["console"], "192.0.2.1")
+        # so "Find cameras" with the key box empty still sends the old key only to the old address
+        status, text = self.ask("/api/connect", {"console": "192.0.2.99", "key": ""})
+        self.assertIn("enter the API key again", text)
+
     def test_setup_from_key_to_wall(self):
         self.pair()
         status, text = self.ask("/api/connect", {"console": "192.0.2.1", "key": "wrong-test-key"})
@@ -432,6 +556,175 @@ class Web(unittest.TestCase):
         r = run("layout", "nothing")
         self.assertEqual(r.returncode, 1)
         self.assertIn("No saved layout", r.stderr)
+
+    def set_up_wall(self):
+        """A wall with one saved layout and TV times, as a person would have left it."""
+        self.pair()
+        self.assertEqual(self.ask("/api/connect", {"console": "192.0.2.1", "key": "good-test-key"})[0], 200)
+        self.ask("/api/layout", {"layout": "4", "tiles": ["Front door", "Driveway", "", ""], "fit": ["Front door"]})
+        self.ask("/api/layout-save", {"name": "Out front", "layout": "4", "tiles": ["Front door", "Driveway", "", ""],
+                                      "fit": ["Front door"]})
+        self.ask("/api/tv", {"enabled": True, "off": "23:15", "on": "06:30", "stopCameras": True})
+
+    def clear_calls(self):
+        open(f"{self.home}/calls", "w").close()
+
+    def test_a_backup_holds_the_settings_and_puts_them_back(self):
+        self.set_up_wall()
+        status, text, disposition = self.fetch("/api/backup")
+        self.assertEqual(status, 200)
+        self.assertRegex(disposition, r'^attachment; filename="pi-view-backup-\d{4}-\d\d-\d\d\.json"$')
+        backup = json.loads(text)
+        self.assertEqual(backup["settings"]["layout"], "4")
+        self.assertEqual(backup["settings"]["cameras"], ["Front door", "Driveway", "", ""])
+        self.assertEqual(backup["settings"]["fit"], ["Front door"])
+        self.assertEqual(backup["settings"]["savedLayouts"][0]["name"], "Out front")
+        self.assertEqual(backup["tv"], {"enabled": True, "off": "23:15", "on": "06:30"})
+        self.assertTrue(backup["settings"]["stopWhenTvOff"])
+        # the key only when asked for, and never a stream address or a pairing
+        self.assertNotIn("apiKey", backup)
+        for secret in ("good-test-key", "secretstreamtoken", "rtsp", "pi_view"):
+            self.assertNotIn(secret, text.decode())
+        self.assertEqual(json.loads(self.fetch("/api/backup?key=1")[1])["apiKey"], "good-test-key")
+
+        # change everything, then put it back
+        self.ask("/api/layout", {"layout": "1", "tiles": ["Driveway"]})
+        self.ask("/api/layout-delete", {"name": "Out front"})
+        self.ask("/api/tv", {"enabled": False, "off": "", "on": ""})
+        self.clear_calls()
+        shown = json.loads(self.ask("/api/restore-check", {"backup": backup})[1])
+        self.assertEqual((shown["wall"], shown["saved"], shown["key"]), ({"tiles": 4, "cameras": 2, "fit": 1}, ["Out front"], "kept"))
+        self.assertEqual(self.config()["layout"], "1")  # looking changes nothing
+        self.assertEqual(self.read("calls"), "")
+        done = json.loads(self.ask("/api/restore", {"backup": backup})[1])
+        self.assertEqual(done, {"restarted": True, "needKey": False, "lookupError": "", "missing": []})
+        self.assertIn("restart pi-view.service", self.read("calls"))
+        state = json.loads(self.ask("/api/state")[1])
+        self.assertEqual((state["layout"], state["tiles"], state["fit"]), ("4", ["Front door", "Driveway", "", ""], ["Front door"]))
+        self.assertEqual([p["name"] for p in state["saved"]], ["Out front"])
+        self.assertEqual({k: state["tv"][k] for k in ("enabled", "off", "on", "stopCameras")}, {"enabled": True, "off": "23:15", "on": "06:30", "stopCameras": True})
+        with open(f"{self.home}/.config/pi-view/sessions.json") as f:
+            self.assertTrue(json.load(f))  # the paired browser is still paired
+
+    def test_a_backup_must_be_nothing_but_a_backup(self):
+        self.set_up_wall()
+        good = json.loads(self.fetch("/api/backup")[1])
+        before = self.config()
+
+        def bad(change, message):
+            data = json.loads(json.dumps(good))
+            change(data)
+            for path in ("/api/restore-check", "/api/restore"):
+                status, text = self.ask(path, {"backup": data})
+                self.assertEqual(status, 400, message)
+                self.assertIn(message, text)
+
+        bad(lambda d: d.pop("pi-view-backup"), "not a pi-view backup")
+        bad(lambda d: d.update({"pi-view-backup": 2}), "newer pi-view")
+        bad(lambda d: d.update({"settings": []}), "not a pi-view backup")
+        bad(lambda d: d["settings"].update({"layout": "5"}), "(layout)")
+        bad(lambda d: d["settings"].update({"cameras": ["a"] * 5}), "(cameras)")
+        bad(lambda d: d["settings"].update({"cameras": [["x"]]}), "(cameras)")
+        bad(lambda d: d["settings"].update({"console": "http://x/y"}), "(console)")
+        bad(lambda d: d["settings"].update({"autoRestart": "yes"}), "(autoRestart)")
+        bad(lambda d: d["settings"].update({"cec_device": "/dev/sda"}), "(cec_device)")
+        bad(lambda d: d["settings"].update({"savedLayouts": [{"name": "", "layout": "4", "tiles": []}]}), "(savedLayouts)")
+        bad(lambda d: d["settings"].update({"savedLayouts": [{"name": "x", "layout": "1", "tiles": ["a", "b"]}]}), "(savedLayouts)")
+        bad(lambda d: d["tv"].update({"off": "25:00"}), "(tv)")
+        bad(lambda d: d["tv"].update({"off": "06:30"}), "(tv)")
+        bad(lambda d: d.update({"apiKey": "short"}), "API key in the backup")
+        self.assertEqual(self.ask("/api/restore", {"backup": "text"})[0], 400)
+        self.assertEqual(self.ask("/api/restore", {})[0], 400)
+        self.assertEqual(self.config(), before)
+        # a setting nobody knows is left out, not kept
+        good["settings"]["surprise"] = 1
+        self.assertEqual(self.ask("/api/restore", {"backup": good})[0], 200)
+        self.assertNotIn("surprise", self.config())
+
+    def test_a_backup_needs_a_browser_that_is_paired(self):
+        self.assertEqual(self.fetch("/api/backup")[0], 401)
+        self.assertEqual(self.fetch("/api/backup?key=1")[0], 401)
+        self.assertEqual(self.ask("/api/restore", {"backup": {}})[0], 401)
+        self.assertEqual(self.ask("/api/restore-check", {"backup": {}})[0], 401)
+
+    def test_restoring_on_another_console_does_not_keep_the_old_key(self):
+        self.set_up_wall()
+        backup = json.loads(self.fetch("/api/backup")[1])
+        backup["settings"]["console"] = "192.0.2.77"
+        self.assertEqual(json.loads(self.ask("/api/restore-check", {"backup": backup})[1])["key"], "missing")
+        self.clear_calls()
+        done = json.loads(self.ask("/api/restore", {"backup": backup})[1])
+        self.assertEqual((done["restarted"], done["needKey"]), (False, True))
+        self.assertNotIn("restart pi-view.service", self.read("calls"))
+        self.assertEqual(self.config()["console"], "192.0.2.77")
+        self.assertFalse(os.path.exists(f"{self.home}/.config/pi-view/api-key"))  # it was entered for the old address
+        self.assertFalse(os.path.exists(f"{self.home}/.config/pi-view/streams.json"))
+        self.assertFalse(json.loads(self.ask("/api/state")[1])["configured"])
+
+        # with the key in the file, the cameras are found again and the wall starts
+        backup["apiKey"] = "good-test-key"
+        backup["settings"]["cameras"] = ["Front door", "Gone", "", ""]
+        self.assertEqual(json.loads(self.ask("/api/restore-check", {"backup": backup})[1])["key"], "in the file")
+        done = json.loads(self.ask("/api/restore", {"backup": backup})[1])
+        self.assertEqual(done, {"restarted": True, "needKey": False, "lookupError": "", "missing": ["Gone"]})
+        self.assertEqual(self.config()["cameras"], ["Front door", "", "", ""])
+        self.assertEqual(oct(os.stat(f"{self.home}/.config/pi-view/api-key").st_mode & 0o777), "0o600")
+
+        # a key that the console refuses is said so, and the wall is left as it is
+        backup["apiKey"] = "bad-test-key"
+        self.clear_calls()
+        done = json.loads(self.ask("/api/restore", {"backup": backup})[1])
+        self.assertEqual((done["restarted"], done["lookupError"]), (False, "UniFi Protect did not accept that API key."))
+        self.assertNotIn("restart pi-view.service", self.read("calls"))
+
+    def test_backup_and_restore_from_the_command_line(self):
+        self.set_up_wall()
+        run = lambda *a, **k: subprocess.run([sys.executable, "-I", f"{self.app}/web.py", *a], env=self.env,
+                                              capture_output=True, text=True, cwd=self.home, **k)
+        r = run("backup", "mine.json")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("API key is not in the file", r.stdout)
+        path = f"{self.home}/mine.json"
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+        with open(path) as f:
+            self.assertNotIn("apiKey", json.load(f))
+        self.assertIn("keep it private", run("backup", "keyed.json", "--with-key").stdout)
+        with open(f"{self.home}/keyed.json") as f:
+            self.assertEqual(json.load(f)["apiKey"], "good-test-key")
+        self.assertEqual(run("backup", "a", "b").returncode, 1)
+
+        self.ask("/api/layout", {"layout": "1", "tiles": ["Driveway"]})
+        self.clear_calls()
+        r = run("restore", "mine.json")  # nobody to ask, so it does nothing
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--yes", r.stderr)
+        self.assertIn("4 tiles, 2 cameras, 1 on Fit", r.stdout)
+        self.assertEqual(self.config()["layout"], "1")
+        r = run("restore", "mine.json", "--yes")
+        self.assertEqual((r.returncode, "Restored. The wall is restarting." in r.stdout), (0, True))
+        self.assertEqual(self.config()["layout"], "4")
+        self.assertIn("restart pi-view.service", self.read("calls"))
+        with open(f"{self.home}/junk.json", "w") as f:
+            f.write("not json")
+        for name in ("junk.json", "missing.json"):
+            r = run("restore", name, "--yes")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("Could not read", r.stderr)
+        with open(f"{self.home}/odd.json", "w") as f:
+            json.dump({"pi-view-backup": 1, "settings": {"layout": "7"}}, f)
+        self.assertIn("(layout)", run("restore", "odd.json", "--yes").stderr)
+
+    def test_the_page_has_the_backup_section_and_the_command_explains_itself(self):
+        with open(f"{REPO}/web/index.html") as f:
+            page = f.read()
+        for mark in ('id="download"', 'id="backupfile"', 'id="dorestore"', "5. Backup and restore"):
+            self.assertIn(mark, page)
+        for command in ("backup", "restore"):
+            r = subprocess.run([sys.executable, f"{REPO}/pi-view", command, "--help"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn(f"pi-view {command}", r.stdout)
+        overview = subprocess.run([sys.executable, f"{REPO}/pi-view", "help"], capture_output=True, text=True).stdout
+        self.assertRegex(overview, r"pi-view backup \[FILE\] \[--with-key\]\s+save the settings")
 
     def test_a_hand_written_grid_is_shown_as_it_is(self):
         os.makedirs(f"{self.home}/.config/pi-view", exist_ok=True)

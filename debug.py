@@ -58,8 +58,11 @@ def write_private(path, text):
 
 URL = re.compile(r"""[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>)\]]+""")
 OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-IPV4 = re.compile(rf"(?<![\w.]){OCTET}(?:\.{OCTET}){{3}}(?![\w.])")
-MAC = re.compile(r"(?i)(?<![\w:-])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![\w:-])")
+IPV4 = re.compile(rf"(?<![\w.]){OCTET}(?:\.{OCTET}){{3}}(?!\w|\.\d)")  # also at the end of a sentence, and in a host name
+MAC = re.compile(r"(?i)(?<![\w:-])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![\w:-])"
+                 r"|(?<![\w:.-])(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}(?![\w:.-])"  # dca6.32aa.bbcc
+                 r"|(?<!\w)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{12}(?!\w)")  # dca632aabbcc
+SERIAL = re.compile(r"(?i)\b(serial(?:\s*number)?\s*[:=]\s*)[0-9a-z]{8,}")  # the Pi's serial number
 IPV6 = re.compile(r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){1,7}:?(?:[0-9a-f]{1,4}:?){0,6}(?![\w:])")
 
 
@@ -72,6 +75,10 @@ class Mask:
         self.host = socket.gethostname()
         streams = read_json(f"{CONF}/streams.json", {}).get("cameras", [])
         tiles = [str(n) for n in (read_json(f"{CONF}/config.json", {}).get("cameras") or [])]
+        console = str(read_json(f"{CONF}/config.json", {}).get("console") or "")
+        # the console's name, unless it is an address, which is masked as one
+        self.console = re.compile(rf"(?i)(?<![\w-]){re.escape(console)}(?![\w-])") if console and not IPV4.fullmatch(console) else None
+        self.who = re.compile(rf"(?<![\w-]){re.escape(self.user)}(?=\s*:\s|\(uid=)") if self.user else None  # sudo and login lines
         self.label, self.names, self.tokens = {}, {}, {}
         others = 0
         for cam in streams:
@@ -93,6 +100,11 @@ class Mask:
                 self.key = f.read().strip()
         except OSError:
             self.key = ""
+        # One pass over the text, whole words only: a name that sits inside a label (a camera called cam1) or inside
+        # another word (a camera called a) cannot be replaced twice or cut a word in two.
+        edge = lambda words: re.compile("|".join(rf"(?<!\w){re.escape(w)}(?!\w)" for w in sorted(words, key=len, reverse=True)))
+        self.name_re = edge(self.names) if self.names else None
+        self.label_re = edge(set(self.names.values()) | set(self.label.values())) if self.label else None
 
     def url(self, m):
         label = next((lab for token, lab in self.tokens.items() if token in m.group(0)), "")
@@ -106,6 +118,11 @@ class Mask:
             s = s.replace(self.key, "<api-key>")
         s = IPV4.sub("<ip>", s)
         s = MAC.sub("<mac>", s)
+        s = SERIAL.sub(r"\1<serial>", s)
+        if self.console:
+            s = self.console.sub("<console>", s)
+        if self.who:
+            s = self.who.sub("<user>", s)
         s = IPV6.sub(lambda m: "<ip6>" if "::" in m.group(0) or m.group(0).count(":") >= 5 else m.group(0), s)
         if self.home and self.home != "/":
             s = s.replace(self.home, "~")
@@ -113,14 +130,14 @@ class Mask:
             s = re.sub(rf"(?<![\w-]){re.escape(self.user)}@", "<user>@", s)
         if self.host:
             s = re.sub(rf"(?<![\w-]){re.escape(self.host)}(?![\w-])", "<host>", s)
-        for name in sorted(self.names, key=len, reverse=True):
-            s = s.replace(name, self.names[name])
+        if self.name_re:
+            s = self.name_re.sub(lambda m: self.names[m.group(0)], s)
         return s
 
     def leaks(self, s):
         """What is still in the text that should not be: an empty list means it is clean."""
         found = []
-        if "://" in s:
+        if URL.search(s):
             found.append("an address")
         found += [f"a stream key ({label})" for token, label in self.tokens.items() if token in s]
         if len(self.key) >= 8 and self.key in s:
@@ -129,7 +146,15 @@ class Mask:
             found.append("an IP address")
         if MAC.search(s):
             found.append("a MAC address")
-        found += [f"the name of {label}" for name, label in self.names.items() if name in s]
+        if SERIAL.search(s):
+            found.append("a serial number")
+        if self.console and self.console.search(s):
+            found.append("the console's name")
+        if self.who and self.who.search(s):
+            found.append("the user name")
+        if self.name_re:  # the labels themselves are not a leak, even when a label is also a camera's name
+            bare = self.label_re.sub("", s) if self.label_re else s
+            found += [f"the name of {label}" for label in sorted({self.names[m.group(0)] for m in self.name_re.finditer(bare)})]
         return found
 
 
@@ -145,11 +170,25 @@ def run(cmd, timeout=5):
     return out if out.strip() else f"({cmd[0]} printed nothing)\n"
 
 
-def tail(path, lines, skip=None):
-    """The last lines of a file, leaving out the ones that match skip."""
+def tail(path, lines, skip=None, most=16 * 1024 * 1024):
+    """The last lines of a file, leaving out the ones that match skip. It reads from the end, and no more than `most`
+    bytes, because a player's log can be very big and most of it is the lines that are skipped."""
     try:
-        with open(path, errors="replace") as f:
-            return "".join([l for l in f.readlines() if not (skip and skip.search(l))][-lines:]) or "(empty)\n"
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start, data, step = size, b"", 65536
+            while True:
+                step = min(step, start)
+                start -= step
+                f.seek(start)
+                data = f.read(step) + data
+                whole = data.decode(errors="replace").split("\n")
+                if start > 0:
+                    whole = whole[1:]  # the first line is cut off
+                kept = [l for l in whole if l and not (skip and skip.search(l))]
+                if len(kept) >= lines or start == 0 or size - start >= most:
+                    return "".join(l + "\n" for l in kept[-lines:]) or "(empty)\n"
+                step *= 2
     except OSError:
         return "(not there)\n"
 
@@ -183,9 +222,12 @@ def tile_state(n, props=("width", "height", "video-codec", "hwdec-current", "est
                 s.settimeout(1.5)
                 s.connect(f"{STATE}/ipc/t{n}.sock")
                 s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 7}) + "\n").encode())
-                buf = b""
+                buf, until = b"", time.time() + 3
                 while True:
-                    buf += s.recv(4096)
+                    chunk = s.recv(4096)
+                    if not chunk or time.time() > until:  # closed without answering, or never finishing
+                        raise OSError("no answer")
+                    buf += chunk
                     line = next((l for l in buf.split(b"\n") if l.startswith(b"{") and b'"request_id"' in l), None)
                     if line:
                         r = json.loads(line)
@@ -329,9 +371,11 @@ def build(reason="asked for", names=True):
 
 
 def blank_name(line):
+    """A line of cameras.txt with the camera's name left out, whatever the name holds (even a " | ")."""
     cells = line.split(" | ")
-    if len(cells) >= 3 and cells[0] != "label":
-        cells[2] = "(left out)"
+    if len(cells) >= 4 and cells[0] != "label":
+        end = -1 if cells[1] == "not on the wall" else -2  # "label | tile N | NAME | size | shown", or "... | NAME | |"
+        cells[2:end] = ["(left out)"]
     return " | ".join(cells)
 
 
@@ -391,11 +435,12 @@ STUCK = re.compile(r"Mutex fail|(?:vchiq|mmal).*(?:time(?:d )?out|failed)", re.I
 def classify(lines):
     """(kind, what happened) if these new kernel lines show the video decoder driver failing, else None."""
     texts = [t for _, t in lines]
-    if any(OOPS.search(t) for t in texts):
-        for t in texts:
-            m = DRIVER.search(t)
-            if m:
-                return "decoder-crash", f"The kernel reported an error in the video decoder driver ({m.group(0)})"
+    for at, t in lines:
+        if OOPS.search(t):  # the driver is named in the fault's own lines, which come within a moment of it
+            for near, other in lines:
+                m = DRIVER.search(other) if abs(near - at) <= 5 else None
+                if m:
+                    return "decoder-crash", f"The kernel reported an error in the video decoder driver ({m.group(0)})"
     stuck = sum(bool(STUCK.search(t)) for t in texts)
     if stuck >= 3:
         return "decoder-stuck", f"The video decoder driver reported {stuck} errors in a row"
@@ -451,7 +496,10 @@ def react(kind, what, wall, tv_off, restart=restart_pi, wait=time.sleep, now=tim
         bad = bad and total > 0 and playing * 2 < total
         if look == 0:
             wait(15)
-    bundle = build(kind)
+    try:
+        bundle = build(kind)
+    except RuntimeError:  # a bundle that cannot be made safely is no reason to leave a dead wall as it is
+        bundle = None
     if not bad:
         note, action = "The wall kept playing, so nothing was restarted.", "kept"
     elif tv_off():

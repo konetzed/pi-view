@@ -130,6 +130,26 @@ button:disabled{opacity:.5;cursor:default}
 <p class="note">Stream addresses, keys and network addresses are always removed. Each camera shows as cam1, cam2 and so on, and cameras.txt in the zip says which is which, so someone helping you can tell which camera had the trouble.</p>
 <p class="note">If this page will not load, run <code>pi-view debug</code> on the Pi.</p>
 </section>
+
+<h2>5. Backup and restore</h2>
+<section>
+<h3 style="font-size:14px;font-weight:500;margin:0 0 6px">Back up this wall</h3>
+<label style="font-size:15px;color:inherit"><input type="checkbox" id="withkey"> Include the UniFi API key</label>
+<p class="note">Off by default. With the key in the file, anyone who gets the file can read your cameras. Without it, you paste the key again after a restore.</p>
+<div class="row"><button id="download">Download backup</button><span class="note" style="margin:0" id="backupname"></span><span id="backupmsg"></span></div>
+<p class="note">Holds the layout, saved layouts, which camera sits where, Fill or Fit, TV times and the other settings. Paired browsers are never included. Camera names are in the file.</p>
+<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+<h3 style="font-size:14px;font-weight:500;margin:0 0 6px">Restore from a backup</h3>
+<div class="row" style="margin-top:0"><button id="choose">Choose backup file</button><input type="file" id="backupfile" accept=".json,application/json" hidden><span class="note" style="margin:0">Nothing changes until you confirm.</span><span id="restoremsg" role="status"></span></div>
+<div id="restorepreview" hidden style="margin-top:12px;border:1px solid var(--line);border-radius:8px;padding:12px 14px">
+<strong id="rpname"></strong><br><span class="note" id="rpmade"></span>
+<table id="rptable" style="width:100%;font-size:14px;margin-top:8px;border-collapse:collapse"></table>
+<p class="note">Restoring replaces these settings here and restarts the wall. Paired browsers stay as they are.</p>
+<div class="row"><button id="dorestore" class="go">Restore and restart wall</button><button id="cancelrestore">Cancel</button></div>
+</div>
+<p class="note">On a new Pi: run install.sh, pair a browser, then restore here.</p>
+<p class="note">From the command line: <code>pi-view backup</code> and <code>pi-view restore FILE</code></p>
+</section>
 </div>
 </main>
 <script>
@@ -294,6 +314,7 @@ function showClock(c) {
   const at = (date, zone) => date.toLocaleTimeString([], {hour: "numeric", minute: "2-digit", timeZone: zone});
   const pi = at(new Date((c.epoch + c.offset * 60) * 1000), "UTC");
   const name = /^[+-]/.test(c.short) || c.short === c.zone ? c.zone : `${c.zone} (${c.short})`;
+  showBackupName(c);
   $("clock").textContent = `These times are on the Pi's clock: ${name}, where it is ${pi} now. To change the time zone, run sudo raspi-config on the Pi.`;
   const differs = -new Date(c.epoch * 1000).getTimezoneOffset() !== c.offset;
   $("clockwarn").hidden = !differs;
@@ -307,6 +328,35 @@ function piTime(at, c) {
   const day = when.toISOString().slice(0, 10) === now.toISOString().slice(0, 10) ? "Today"
     : when.toLocaleDateString([], {month: "short", day: "numeric", timeZone: "UTC"});
   return `${day} ${when.toLocaleTimeString([], {hour: "numeric", minute: "2-digit", timeZone: "UTC"})}`;
+}
+
+// The backup file is named for the date on the Pi.
+function showBackupName(c) {
+  $("backupname").textContent = `pi-view-backup-${new Date((c.epoch + c.offset * 60) * 1000).toISOString().slice(0, 10)}.json`;
+}
+
+let pending = null;  // the backup file that was chosen, which waits for a yes
+
+function showRestore(name, a) {
+  $("rpname").textContent = name;
+  $("rpmade").textContent = `Made ${a.made || "at an unknown time"} by pi-view ${a.version || "an unknown version"}`;
+  const key = {"in the file": "In the file.", kept: "Not in the file. The key on this Pi stays.",
+               missing: "Not in the file. You'll be asked for it next."}[a.key];
+  const rows = [
+    ["Wall", a.wall.tiles ? `${a.wall.tiles} tiles, ${a.wall.cameras} cameras, ${a.wall.fit} on Fit` : "No wall saved"],
+    ["Saved layouts", a.saved.length ? `${a.saved.length} (${a.saved.join(", ")})` : "None"],
+    ["TV", (a.tv.enabled ? `Off ${a.tv.off}, on ${a.tv.on}` : "No schedule") + (a.tv.stopCameras ? ", cameras stop while off" : "")],
+    ["UniFi Protect", a.console || "Not in the file"],
+    ["UniFi API key", key],
+  ];
+  $("rptable").textContent = "";
+  rows.forEach(([label, value]) => {
+    const tr = $("rptable").insertRow(), l = tr.insertCell(), v = tr.insertCell();
+    l.textContent = label; v.textContent = value;
+    l.style.cssText = "color:var(--soft);padding:4px 0;width:36%;vertical-align:top";
+    v.style.cssText = "padding:4px 0";
+  });
+  $("restorepreview").hidden = false;
 }
 
 const bundleUrl = name => `/api/debug/${name}` + ($("nonames").checked ? "?names=0" : "");
@@ -374,7 +424,12 @@ function show(state) {
   if (redraw || ((!loaded || changed) && !wallTouched)) {
     redraw = false;
     fit = new Set(state.fit);
-    if (state.layout) { layout = state.layout; tiles = [...state.tiles]; } else suggest();
+    if (state.layout) {
+      // a camera that has no stream now shows as Empty, so the list must say Empty too, or saving would be refused
+      const usable = new Set(state.cameras.filter(c => c.usable).map(c => c.name));
+      layout = state.layout;
+      tiles = state.tiles.map(n => usable.has(n) ? n : "");
+    } else suggest();
     drawWall();
   } else if (changed) drawWall();
   showSaved(state.saved || []);
@@ -440,6 +495,52 @@ $("bundle").onclick = () => act($("bundle"), "bundlemsg", "Making the bundle. Th
   location.href = bundleUrl(made.name);
 });
 $("rollback").onclick = () => { if (confirm("Go back to the earlier version?")) act($("rollback"), "statusmsg", "Starting.", "Rolling back.", () => call("/api/rollback", {})); };
+
+$("download").onclick = () => act($("download"), "backupmsg", "Making the backup.", "Saved. Downloading.", async () => {
+  const r = await fetch("/api/backup" + ($("withkey").checked ? "?key=1" : ""));
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "That did not work.");
+  const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
+  a.href = url;
+  a.download = ((r.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/) || [])[1] || "pi-view-backup.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+$("choose").onclick = () => $("backupfile").click();
+$("backupfile").onchange = async () => {
+  const file = $("backupfile").files[0];
+  $("backupfile").value = "";
+  pending = null;
+  $("restorepreview").hidden = true;
+  if (!file) return;
+  if (file.size > 200000) return say("restoremsg", "That file is too big to be a backup.", false);
+  let data;
+  try { data = JSON.parse(await file.text()); } catch (e) { return say("restoremsg", "That is not a pi-view backup.", false); }
+  try {
+    const about = await call("/api/restore-check", {backup: data});
+    pending = data;
+    say("restoremsg", "", true);
+    showRestore(file.name, about);
+  } catch (e) { say("restoremsg", e.message, false); }
+};
+$("cancelrestore").onclick = () => { pending = null; $("restorepreview").hidden = true; say("restoremsg", "", true); };
+$("dorestore").onclick = async () => {
+  if (!pending) return;
+  $("dorestore").disabled = true;
+  say("restoremsg", "Restoring. This can take a minute.", true);
+  try {
+    const done = await call("/api/restore", {backup: pending});
+    pending = null;
+    $("restorepreview").hidden = true;
+    const gone = done.missing, bits = ["Restored." + (done.restarted ? " The wall is restarting." : "")];
+    if (done.lookupError) bits.push(`The camera lookup did not work: ${done.lookupError} Fix it in step 1.`);
+    else if (done.needKey) bits.push("Enter the UniFi API key in step 1.");
+    if (gone.length) bits.push(`${gone.join(", ")} ${gone.length === 1 ? "is" : "are"} no longer in UniFi Protect, so ${gone.length === 1 ? "its tile is" : "those tiles are"} empty.`);
+    say("restoremsg", bits.join(" "), !done.lookupError && !done.needKey && !gone.length);
+    redraw = true;
+    await refresh();
+  } catch (e) { say("restoremsg", e.message, false); }
+  finally { $("dorestore").disabled = false; }
+};
 
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);

@@ -39,6 +39,9 @@ server.listen()
 while True:
     client, _ = server.accept()
     client.recv(4096)
+    if os.path.exists(os.environ["HOME"] + "/closing"):  # a player that is shutting down closes without answering
+        client.close()
+        continue
     stuck = os.path.exists(os.environ["HOME"] + "/frozen")  # a player whose decoder has hung shows the same time for ever
     client.sendall((json.dumps({"data": 1.0 if stuck else time.monotonic(), "error": "success", "request_id": 7}) + "\\n").encode())
     client.close()
@@ -430,6 +433,123 @@ with open("{self.home}/sudo.calls", "a") as f:
             json.dump({"console": "192.0.2.1"}, f)
         self.assertEqual(self.tiles("run").returncode, 0)
         self.assertIn("open the web page", self.tiles("config").stderr)
+
+    def streams(self, **missing):
+        """streams.json for cam 0 to cam 3, with no stream for the ones named (as cam_2=True)."""
+        with open(f"{self.home}/.config/pi-view/streams.json", "w") as f:
+            json.dump({"cameras": [{"name": f"cam {i}", "streams": {} if missing.get(f"cam_{i}") else {"low": "rtsp://192.0.2.1:7447/x"}}
+                                   for i in range(4)]}, f)
+
+    def test_a_camera_with_no_stream_leaves_its_tile_empty_and_the_wall_starts(self):
+        self.streams(cam_2=True)  # offline when the cameras were last found
+        r = self.tiles("start", "low", "no")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.addCleanup(self.tiles, "stop")
+        self.assertIn("no stream for: cam 2", r.stderr)
+        time.sleep(1)
+        with open(f"{self.home}/mpv.args") as f:
+            titles = sorted(line.split("--title=")[1].split()[0] for line in f.read().splitlines())
+        self.assertEqual(titles, ["pi-view-1", "pi-view-2", "pi-view-3"])
+        self.assertIn("playing 3 of 3", self.tiles("health").stdout)
+
+    def test_a_wall_where_no_camera_has_a_stream_waits_instead_of_failing(self):
+        self.streams(cam_0=True, cam_1=True, cam_2=True, cam_3=True)
+        r = self.tiles("run")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("none of the chosen cameras has a stream", r.stderr)
+        self.assertIn("none of the chosen cameras has a stream", self.tiles("config").stderr)
+
+    def test_a_camera_that_is_offline_keeps_the_streams_it_had(self):
+        with open(f"{self.home}/.config/pi-view/api-key", "w") as f:
+            f.write("test-key\n")
+        with open(f"{self.home}/.config/pi-view/streams.json", "w") as f:
+            json.dump({"host": "192.0.2.1", "cameras": [
+                {"id": "a", "name": "Door", "streams": {"low": "rtsp://192.0.2.1:7447/old-a"}},
+                {"id": "b", "name": "Garage", "streams": {"low": "rtsp://192.0.2.1:7447/old-b"}, "size": [1600, 1200]},
+                {"id": "c", "name": "Shed", "streams": {}}]}, f)
+        driver = textwrap.dedent("""
+            import io, json, runpy, sys, time, urllib.request
+            time.sleep = lambda s: None
+            def fake(request, **kw):
+                path = request.full_url.split("/v1", 1)[1]
+                if path == "/cameras":
+                    body = [{"id": "a", "name": "Door", "state": "CONNECTED"}, {"id": "b", "name": "Garage", "state": "DISCONNECTED"},
+                            {"id": "c", "name": "Shed", "state": "DISCONNECTED"}, {"name": "No id", "state": "CONNECTED"},
+                            {"id": "d", "name": ["not", "text"], "state": "CONNECTED"}]
+                elif path == "/cameras/a/rtsps-stream":
+                    body = {"low": "rtsps://192.0.2.1:7441/new-a?enableSrtp"}
+                else:
+                    raise AssertionError(path)
+                r = io.BytesIO(json.dumps(body).encode())
+                r.status = 200
+                return r
+            urllib.request.urlopen = fake
+            sys.argv = [sys.argv[1], "192.0.2.1"]
+            runpy.run_path(sys.argv[0], run_name="__main__")
+        """)
+        r = subprocess.run([sys.executable, "-c", driver, f"{REPO}/discover.py"], env=self.env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("old-b", r.stdout)  # stream paths stay out of what it prints
+        with open(f"{self.home}/.config/pi-view/streams.json") as f:
+            cameras = {c["name"]: c for c in json.load(f)["cameras"]}
+        self.assertEqual(sorted(cameras), ["Door", "Garage", "Shed"])
+        self.assertEqual(cameras["Door"]["streams"], {"low": "rtsp://192.0.2.1:7447/new-a"})
+        self.assertEqual((cameras["Garage"]["streams"], cameras["Garage"]["size"]),
+                         ({"low": "rtsp://192.0.2.1:7447/old-b"}, [1600, 1200]))
+        self.assertEqual(cameras["Shed"]["streams"], {})  # nothing was known before, so there is nothing to keep
+        self.assertEqual(oct(os.stat(f"{self.home}/.config/pi-view/streams.json").st_mode & 0o777), "0o600")
+        self.assertFalse(os.path.exists(f"{self.home}/.config/pi-view/streams.json.tmp"))
+
+    def test_a_player_that_closes_without_answering_does_not_hang_anything(self):
+        r = self.tiles("start", "low", "no")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.addCleanup(self.tiles, "stop")
+        time.sleep(1)
+        open(f"{self.home}/closing", "w").close()
+        started = time.time()
+        self.assertIn("playing 0 of 4", self.tiles("health").stdout)  # this hung for ever, using a whole core
+        self.assertIn("-", self.tiles("stats", "1").stdout)
+        driver = ("import json, sys; sys.path.insert(0, sys.argv[1]); import debug; print(json.dumps(debug.tile_state(1)))")
+        r = subprocess.run([sys.executable, "-c", driver, REPO], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(all(v is None for v in json.loads(r.stdout).values()), r.stdout)
+        self.assertLess(time.time() - started, 40)
+
+    def test_logs_that_grow_without_limit_are_kept_in_check(self):
+        env = dict(self.env, PI_VIEW_LOG_MAX="2000", PI_VIEW_TEXT_MAX="5000", PI_VIEW_TRIM_EVERY="2")
+        state = f"{self.home}/.local/state/pi-view"
+        os.makedirs(f"{state}/logs", exist_ok=True)
+        service = subprocess.Popen([sys.executable, "-I", f"{REPO}/tiles.py", "run"], env=env, stdout=subprocess.DEVNULL)
+        self.addCleanup(service.kill)
+        time.sleep(4)
+        with open(f"{state}/drops.log", "w") as f:  # too long: the newest fifth is kept, in whole lines
+            f.writelines(f"2026-12-20 13:00:{i % 60:02d} line {i:04d}\n" for i in range(400))
+        with open(f"{state}/logs/t2.log", "w") as f:  # a player's log that has grown too big
+            f.write("x" * 5000)
+        def ends():
+            if not os.path.exists(f"{self.home}/ends"):
+                return 0
+            with open(f"{self.home}/ends") as f:
+                return f.read().count("asked")
+
+        before = ends()
+        for _ in range(40):
+            time.sleep(0.5)
+            with open(f"{self.home}/mpv.args") as f:
+                if len(f.read().splitlines()) >= 5:
+                    break
+        os.remove(f"{state}/logs/t2.log")  # the new player empties its log; the stand-in does not
+        with open(f"{self.home}/mpv.args") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertIn("--title=pi-view-2", lines[-1])  # that player alone was restarted
+        self.assertEqual(ends() - before, 1)
+        with open(f"{state}/drops.log") as f:
+            kept = f.read().splitlines()
+        self.assertTrue(0 < len(kept) < 400 and kept[-1].endswith("line 0399") and kept[0].startswith("2026-"), kept[:2])
+        self.assertLessEqual(sum(len(l) + 1 for l in kept), 1100)
+        self.assertEqual(self.tiles("health").returncode, 0)
 
     def test_the_web_page_comes_and_goes_with_the_version(self):
         self.release("v0.1.0", web=False)

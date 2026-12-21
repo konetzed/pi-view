@@ -37,7 +37,7 @@ It checks the Pi, lists what it would change, and asks before doing it. It uses 
 | `gpu_mem=256` in `/boot/firmware/config.txt` (the old file is kept) | without it, extra tiles stay black |
 | `video` and `render` groups | access to the video hardware |
 | a few lines in `~/.profile` | start the compositor on the first console |
-| a `sudo` rule for `systemctl reboot` only | so the Pi can restart itself after a video decoder crash |
+| a `sudo` rule for rebooting (`systemctl reboot`, and the same with `--force`) and nothing else | so the Pi can restart itself after a video decoder crash |
 | the newest release in `~/pi-view` | the wall service, the web page and the TV timers |
 
 Reboot when it asks. Running it again is safe, and `bash /tmp/install.sh --dry-run` only shows what it would do.
@@ -56,6 +56,12 @@ computer, type the code, then:
    each tile, and Fill or Fit. If a camera has since gone from Protect, its tile is left empty and the page says so. From a shell: `pi-view layouts` lists them and `pi-view layout NAME` switches.
 3. **TV schedule:** set when the TV goes off and on.
 
+**Backup and restore** (step 5 on the page) saves the layout, saved layouts, camera positions, Fill or Fit, TV times
+and other settings in one file, and puts them back on this Pi or a new one (run `install.sh` and pair a browser
+first). The UniFi API key is left out unless you tick the box, because anyone who gets a file with the key in it can
+read your cameras. The file holds camera names, and never paired browsers. From a shell: `pi-view backup [FILE]
+[--with-key]` and `pi-view restore FILE`.
+
 The same page shows how many tiles are playing, and can restart, check for updates, upgrade and roll back.
 After an upgrade it lists what changed (from `CHANGELOG.md`) and asks you to reload. To pair another
 browser later, use "Show code on TV".
@@ -71,6 +77,10 @@ Over SSH you can pair without seeing the TV, and manage the paired browsers:
 The page is for your home network. It speaks plain HTTP, so the API key is not encrypted on its way to
 the Pi; do not expose port 8080 to the internet. If your computer is on a different subnet from the Pi,
 use the IP address (not the `.local` name) and allow port 8080 in your firewall.
+
+UniFi Protect uses a self-signed certificate, and pi-view does not check it. The API key is therefore sent to
+whatever answers at the address you entered, and the camera streams are not checked either. That is fine on a
+network you trust; do not use pi-view across a network you do not.
 
 Settings are kept in `~/.config/pi-view/`; `config.example.json` shows the format if you would rather
 edit `config.json` by hand. Then run `systemctl --user restart pi-view`.

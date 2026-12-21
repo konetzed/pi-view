@@ -48,6 +48,17 @@ COMMANDS = {
                "Switches to the saved layout called NAME (see 'pi-view layouts'; capitals do not matter, and a name with\n"
                "spaces works with or without quotes). The wall restarts, closing the tiles one at a time. A camera that\n"
                "UniFi Protect no longer has leaves its tile empty, and this says so."),
+    "backup": ("backup [FILE] [--with-key]", "save the settings to a file",
+               "Writes the layout, saved layouts, which camera sits where, Fill or Fit, the TV times and the other settings\n"
+               "to a file (pi-view-backup-DATE.json in this folder, or FILE). Paired browsers are never included.\n\n"
+               "  --with-key   put the UniFi API key in the file too; anyone who gets the file can then read your cameras\n\n"
+               "The file holds camera names. Without the key you enter it again after a restore."),
+    "restore": ("restore FILE [--yes]", "put a backup back and restart the wall",
+                "Shows what is in the backup, asks, then replaces the settings here with it and restarts the wall.\n"
+                "On a new Pi, run install.sh first.\n\n"
+                "  --yes   do not ask first\n\n"
+                "Paired browsers stay as they are. If the file has no API key and the UniFi Protect address is a different\n"
+                "one, the old key is removed and you enter the new one on the web page."),
     "stop": ("stop", "stop the wall", "Stops the wall until you run 'pi-view start' or the Pi restarts."),
     "start": ("start", "start the wall again", "Starts the wall service."),
     "tv": ("tv on|off|status", "switch the TV on or off over HDMI-CEC now, or ask what it is doing",
@@ -73,16 +84,17 @@ COMMANDS = {
 }
 GROUPS = [("Looking", ["status", "health", "stats", "drops", "problems"]),
           ("Debugging", ["debug", "restart-check"]),
-          ("The wall and the TV", ["restart", "layouts", "layout", "stop", "start", "tv"]),
+          ("The wall and the TV", ["restart", "layouts", "layout", "backup", "restore", "stop", "start", "tv"]),
           ("Pairing a browser", ["code", "pairings", "unpair"]),
           ("Versions", ["version", "check", "upgrade", "rollback"])]
 
 
 def overview():
+    width = max(len(c[0]) for c in COMMANDS.values()) + 2
     lines = ["pi-view: look after the camera wall", "", "  pi-view help COMMAND     explain one command (so does pi-view COMMAND --help)"]
     for title, names in GROUPS:
         lines += ["", f"{title}:"]
-        lines += [f"  pi-view {COMMANDS[n][0]:<20}{COMMANDS[n][1]}" for n in names]
+        lines += [f"  pi-view {COMMANDS[n][0]:<{width}}{COMMANDS[n][1]}" for n in names]
     lines += ["", "The web page does all of this too, except pairing from a shell and debugging when the page will not load."]
     return "\n".join(lines) + "\n"
 
@@ -130,6 +142,7 @@ def main(args):
     simple = {
         "health": ("tiles.py", ["health"]), "stats": ("tiles.py", ["stats"]),
         "layouts": ("web.py", ["layouts"]), "layout": ("web.py", ["layout"]),
+        "backup": ("web.py", ["backup"]), "restore": ("web.py", ["restore"]),
         "code": ("web.py", ["code"]), "pairings": ("web.py", ["pairings"]), "unpair": ("web.py", ["unpair"]),
         "debug": ("debug.py", ["bundle"]), "problems": ("debug.py", ["problems"]),
         "restart-check": ("debug.py", ["restart-check"]),
@@ -152,6 +165,8 @@ def main(args):
             sys.exit("pi-view unpair ID|all  (see pi-view pairings)")
         if cmd == "layout" and not rest:
             sys.exit("pi-view layout NAME  (see pi-view layouts)")
+        if cmd == "restore" and not [a for a in rest if a != "--yes"]:
+            sys.exit("pi-view restore FILE  (see pi-view backup)")
         if cmd == "tv" and rest not in (["on"], ["off"], ["status"]):
             sys.exit("pi-view tv on|off|status")
         run(script, *fixed, *rest)
