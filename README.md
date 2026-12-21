@@ -34,6 +34,7 @@ from UniFi Protect:
 | 9 Low streams | about 21 hours with no drops |
 | 12 Low streams | clean for over an hour |
 | 16 Low streams | fine in a short test |
+| High streams | not tested; most are 2K or 4K |
 | 20 Low streams | the last four never started |
 | 4K streams | garbage on screen; do not use them |
 
@@ -86,6 +87,12 @@ Then, on the page:
    picture with bars. To keep an arrangement, type a name and click **Save as layout**; it then appears under
    **Saved layouts**, and one click brings it back (the wall restarts). A layout remembers the shape, the camera in
    each tile, and Fill or Fit. If a camera has since gone from Protect, its tile is left empty and the page says so. From a shell: `pi-view layouts` lists them and `pi-view layout NAME` switches. The picture at the top of this page shows this step.
+
+   Each camera also has a **Stream** choice: Auto, Low, Medium or High. Auto is Medium in a large tile and Low
+   in a small one. The choice belongs to the camera, so it stays when you move the camera to another tile or switch
+   layouts, and a backup holds it. A camera shows only the streams Protect says it has. High is often 2K or 4K, and a
+   Pi 4 can decode very few of those (see the table below), so the page warns you. From a shell: `pi-view quality`
+   lists the choices and `pi-view quality "Front door" medium` sets one.
 3. **TV schedule:** set when the TV goes off and on.
 
    <picture>
@@ -214,7 +221,7 @@ current state. Stream addresses and keys, API keys, IP and MAC addresses and the
 replaced by labels before anything is written, and the bundle is checked again afterwards: if it would still
 give one away, it is not made. Each camera appears as `cam1`, `cam2` and so on (the number of its tile), and
 `cameras.txt` says which camera that is, with its picture size and Fill or Fit, so someone helping you can tell which
-camera had the trouble. Use `pi-view debug --no-names` (or tick "Leave camera names out") to leave the names out of
+camera had the trouble (the stream it is set to is there too). Use `pi-view debug --no-names` (or tick "Leave camera names out") to leave the names out of
 `cameras.txt` as well. Bundles are kept in `~/.local/state/pi-view/reports/`; the newest 12 stay.
 
 ## TV on and off

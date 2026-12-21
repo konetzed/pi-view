@@ -45,6 +45,12 @@ except (OSError, ValueError, AttributeError) as e:
     sys.exit(f"cannot read {CONF}/config.json ({type(e).__name__}: {e}); open the web page, or see config.example.json")
 
 
+# Which stream each camera is set to on the web page: low, medium or high. A camera that is not listed is on Auto:
+# Medium in a large tile and Low otherwise.
+QUALITY = {str(k).strip(): v for k, v in (CFG.get("quality") if isinstance(CFG.get("quality"), dict) else {}).items()
+           if v in ("low", "medium", "high")}
+
+
 def grid(n):
     return [(x * 12 // n, y * 12 // n, 12 // n, 12 // n) for y in range(n) for x in range(n)]
 
@@ -208,7 +214,10 @@ def launch(i, quality, hwdec, env, by_name):
     for t in tokens:  # "fps15": show at most 15 frames per second (drops frames before they are drawn)
         if t.startswith("fps") and t[3:].isdigit():
             extra.append(f"--vf=fps={int(t[3:])}")
-    if "med" in tokens:  # this tile uses the Medium stream (more frames per second on cameras whose Low stream is choppy)
+    chosen = QUALITY.get(ORDER[i])
+    if chosen:  # the camera's own setting wins over the tile's size, and over an experiment's "med"
+        url = cam["streams"].get(chosen) or url
+    elif "med" in tokens:  # this tile uses the Medium stream (more frames per second on cameras whose Low stream is choppy)
         url = cam["streams"].get("medium") or url
     if "rtsps" in tokens:  # encrypted stream: TLS on 7441 with SRTP, as the console offers it
         url = url.replace("rtsp://", "rtsps://", 1).replace(":7447/", ":7441/", 1) + "?enableSrtp"

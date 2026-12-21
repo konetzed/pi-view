@@ -2,6 +2,13 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.10
+- Each camera has a Stream choice on the page: Auto, Low, Medium or High
+- A camera shows only the streams it has, and High comes with a warning
+- The choice stays with the camera when you change layouts, and a backup holds it
+- New command: pi-view quality lists the choices and sets one
+- Debug bundles say which stream each camera is set to
+
 ## 0.3.9
 - A full or read-only card no longer stops the Pi from restarting itself after a video decoder crash
 - Fixed a player's reply being thrown away when it arrived in pieces, which could look like a stalled tile

@@ -117,6 +117,19 @@ open("{self.home}/sudo.calls", "a").write(" ".join(sys.argv[1:]) + "\\n")''')
         self.assertNotIn("Link is Up", files["kernel-problems.txt"])
         self.assertEqual(json.loads(files["config.txt"])["tiles"], ["cam1", "cam2"])
 
+    def test_the_bundle_says_which_stream_each_camera_is_set_to(self):
+        path = f"{self.home}/.config/pi-view/config.json"
+        with open(path) as f:
+            cfg = json.load(f)
+        with open(path, "w") as f:
+            json.dump({**cfg, "quality": {"Driveway": "medium"}}, f)
+        _, files = self.bundle()
+        self.assertIn("cam1 | tile 1 | Driveway | 1920x1080 | Fill | medium", files["cameras.txt"])
+        self.assertIn("cam2 | tile 2 | Front door | 1600x1200 | Fit | auto", files["cameras.txt"])
+        self.assertEqual(json.loads(files["config.txt"])["quality"], {"cam1": "medium"})
+        for name in NAMES:
+            self.assertNotIn(name, files["config.txt"])
+
     def test_bundle_can_leave_the_names_out(self):
         path, files = self.bundle(names=False)
         for name in NAMES:

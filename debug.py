@@ -274,13 +274,14 @@ def legend():
     streams = {str(c.get("name", "")).strip(): c for c in read_json(f"{CONF}/streams.json", {}).get("cameras", [])}
     tiles = [str(n) for n in (cfg.get("cameras") or [])]
     fit = set(cfg.get("fit") or [])
+    chosen = cfg.get("quality") if isinstance(cfg.get("quality"), dict) else {}
     mask = Mask()
     rows = []
     for i, name in enumerate(tiles, 1):
         if not name:
             continue
         size = streams.get(name, {}).get("size") or ["?", "?"]
-        rows.append(f"{mask.label.get(name, '?')} | tile {i} | {name} | {size[0]}x{size[1]} | {'Fit' if name in fit else 'Fill'}")
+        rows.append(f"{mask.label.get(name, '?')} | tile {i} | {name} | {size[0]}x{size[1]} | {'Fit' if name in fit else 'Fill'} | {chosen.get(name, 'auto')}")
     for name, label in mask.label.items():
         if name and name not in tiles:
             rows.append(f"{label} | not on the wall | {name} | |")
@@ -292,6 +293,9 @@ def sanitized_config():
     keep = {k: cfg[k] for k in ("layout", "grid", "screen", "autoRestart") if k in cfg}
     keep["tiles"] = [("cam%d" % i if n else "") for i, n in enumerate(cfg.get("cameras") or [], 1)]
     keep["fit"] = sorted(Mask().label.get(n, "?") for n in cfg.get("fit") or [])
+    if isinstance(cfg.get("quality"), dict):
+        label = Mask().label
+        keep["quality"] = {label.get(n, "?"): v for n, v in sorted(cfg["quality"].items())}
     return json.dumps(keep, indent=1) + "\n"
 
 
@@ -334,7 +338,7 @@ def parts(reason):
                          r"oom-kill|i/o error|ext4-fs.*error|(?:vchiq|mmal|codec|v4l2|rpivid|usb|mmc\d?).*(?:fail|error|time ?out|reset)")
     out = [
         ("summary.txt", summary(reason)),
-        ("cameras.txt", "label | tile | name | picture | shown\n" + "\n".join(legend()) + "\n"),
+        ("cameras.txt", "label | tile | name | picture | shown | stream\n" + "\n".join(legend()) + "\n"),
         ("config.txt", sanitized_config()),
         ("kernel-problems.txt", "".join(l + "\n" for l in kernel.splitlines() if trouble.search(l)) or "(none)\n"),
         ("kernel.log", kernel),
@@ -398,7 +402,7 @@ def blank_name(line):
     """A line of cameras.txt with the camera's name left out, whatever the name holds (even a " | ")."""
     cells = line.split(" | ")
     if len(cells) >= 4 and cells[0] != "label":
-        end = -1 if cells[1] == "not on the wall" else -2  # "label | tile N | NAME | size | shown", or "... | NAME | |"
+        end = -1 if cells[1] == "not on the wall" else -3  # "label | tile N | NAME | size | shown | stream", or "... | NAME | |"
         cells[2:end] = ["(left out)"]
     return " | ".join(cells)
 

@@ -26,6 +26,7 @@ cameras = [{{"name": n, "streams": {{"low": "{STREAM}"}}}} for n in ("Front door
 cameras.append({{"name": "Unplugged", "streams": {{}}}})
 cameras[0]["size"] = [1600, 1200]
 cameras[1]["size"] = [1920, 1080]
+cameras[1]["streams"]["medium"] = "{STREAM}-medium"
 json.dump({{"cameras": cameras}}, open(conf + "/streams.json", "w"))
 """
 
@@ -629,6 +630,82 @@ class Web(unittest.TestCase):
         self.assertEqual({k: state["tv"][k] for k in ("enabled", "off", "on", "stopCameras")}, {"enabled": True, "off": "23:15", "on": "06:30", "stopCameras": True})
         with open(f"{self.home}/.config/pi-view/sessions.json") as f:
             self.assertTrue(json.load(f))  # the paired browser is still paired
+
+    def test_each_camera_can_be_set_to_its_own_stream(self):
+        self.set_up_wall()
+        state = json.loads(self.ask("/api/state")[1])
+        have = {c["name"]: c["qualities"] for c in state["cameras"]}
+        self.assertEqual((have["Front door"], have["Driveway"], have["Unplugged"]), (["low"], ["low", "medium"], []))
+        self.assertEqual(state["quality"], {})
+        tiles = ["Front door", "Driveway", "", ""]
+        self.clear_calls()
+        # Auto is no setting at all; a camera that is gone from Protect keeps nothing
+        r = self.ask("/api/layout", {"layout": "4", "tiles": tiles, "quality": {"Driveway": "medium", "Front door": "auto", "Gone": "low"}})
+        self.assertEqual(r[0], 200, r)
+        self.assertIn("restart pi-view.service", self.read("calls"))
+        self.assertEqual(self.config()["quality"], {"Driveway": "medium"})
+        self.assertEqual(json.loads(self.ask("/api/state")[1])["quality"], {"Driveway": "medium"})
+        # a layout from the page that says nothing about streams leaves them as they were
+        self.ask("/api/layout", {"layout": "4", "tiles": tiles})
+        self.assertEqual(self.config()["quality"], {"Driveway": "medium"})
+        # switching to a saved layout does too
+        self.assertEqual(self.ask("/api/layout-use", {"name": "Out front"})[0], 200)
+        self.assertEqual(self.config()["quality"], {"Driveway": "medium"})
+        for bad in ({"Front door": "high"}, {"Driveway": "ultra"}, {"Driveway": 5}, ["Driveway"], "low"):
+            r = self.ask("/api/layout", {"layout": "4", "tiles": tiles, "quality": bad})
+            self.assertEqual(r[0], 400, bad)
+        self.assertIn("has no high stream", self.ask("/api/layout", {"layout": "4", "tiles": tiles, "quality": {"Front door": "high"}})[1])
+        self.assertEqual(self.config()["quality"], {"Driveway": "medium"})  # a refused request changes nothing
+        self.assertEqual(self.ask("/api/layout", {"layout": "4", "tiles": tiles, "quality": {}})[0], 200)
+        self.assertNotIn("quality", self.config())  # all on Auto leaves nothing behind
+
+    def test_the_stream_choice_goes_into_a_backup_and_comes_back(self):
+        self.set_up_wall()
+        self.ask("/api/layout", {"layout": "4", "tiles": ["Front door", "Driveway", "", ""], "quality": {"Driveway": "medium"}})
+        backup = json.loads(self.fetch("/api/backup")[1])
+        self.assertEqual(backup["settings"]["quality"], {"Driveway": "medium"})
+        self.ask("/api/layout", {"layout": "4", "tiles": ["Front door", "Driveway", "", ""], "quality": {}})
+        self.assertNotIn("quality", self.config())
+        self.assertEqual(self.ask("/api/restore", {"backup": backup})[0], 200)
+        self.assertEqual(self.config()["quality"], {"Driveway": "medium"})
+        for bad in ({"Driveway": "ultra"}, ["Driveway"], {"": "low"}, {"x" * 200: "low"}):
+            broken = json.loads(json.dumps(backup))
+            broken["settings"]["quality"] = bad
+            self.assertEqual(self.ask("/api/restore-check", {"backup": broken})[0], 400, bad)
+
+    def test_streams_from_the_command_line(self):
+        self.set_up_wall()
+        run = lambda *a: subprocess.run([sys.executable, "-I", f"{self.app}/web.py", *a], env=self.env, capture_output=True, text=True)
+        r = run("quality")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"Driveway\s+auto\s+\(has low, medium\)")
+        self.assertRegex(r.stdout, r"Front door\s+auto\s+\(has low\)")
+        self.assertNotIn("Unplugged", r.stdout)
+        self.clear_calls()
+        r = run("quality", "driveway", "medium")  # capitals do not matter
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "Driveway is now on Medium. The wall is restarting."), r.stderr)
+        self.assertEqual(self.config()["quality"], {"Driveway": "medium"})
+        self.assertEqual(self.config()["layout"], "4")  # nothing else moved
+        self.assertIn("restart pi-view.service", self.read("calls"))
+        self.assertRegex(run("quality").stdout, r"Driveway\s+medium")
+        for args, said in ((("Front door", "high"), "has no high stream"), (("Nobody", "low"), "No camera called Nobody"),
+                           (("Driveway", "ultra"), "pi-view quality NAME")):
+            r = run("quality", *args)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn(said, r.stderr)
+        self.assertEqual(run("quality", "Driveway", "auto").returncode, 0)
+        self.assertNotIn("quality", self.config())
+
+    def test_the_page_and_command_offer_the_stream_choice(self):
+        with open(f"{REPO}/web/index.html") as f:
+            page = f.read()
+        for mark in ("function addQuality", "High is often 2K or 4K", "quality});"):
+            self.assertIn(mark, page)
+        r = subprocess.run([sys.executable, f"{REPO}/pi-view", "quality", "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("pi-view quality", r.stdout)
+        overview = subprocess.run([sys.executable, f"{REPO}/pi-view", "help"], capture_output=True, text=True).stdout
+        self.assertRegex(overview, r"pi-view quality \[NAME low\|medium\|high\|auto\]\s+show or set")
 
     def test_a_wall_set_by_hand_with_a_grid_is_restarted_by_a_restore(self):
         self.set_up_wall()

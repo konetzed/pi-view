@@ -41,7 +41,10 @@ button:disabled{opacity:.5;cursor:default}
 .shape{font-size:11px;line-height:1.3;text-align:center;color:var(--warn);background:var(--warnbg);border-radius:6px;padding:2px 6px}
 .choice{display:flex;gap:4px}
 .choice button{font-size:11px;line-height:1.2;padding:2px 10px}
-@container (max-height:100px){.shape{display:none}}
+.qnote{font-size:11px;line-height:1.3;text-align:center;color:var(--soft)}
+.qnote.warn{color:var(--warn);background:var(--warnbg);border-radius:6px;padding:2px 6px}
+.choice button[aria-disabled="true"]{opacity:.45;cursor:default}
+@container (max-height:100px){.shape,.qnote{display:none}}
 #wall select{width:100%;font-size:12px;padding:2px}
 </style>
 </head>
@@ -157,7 +160,7 @@ button:disabled{opacity:.5;cursor:default}
 const $ = id => document.getElementById(id);
 const grid = n => [...Array(n * n)].map((_, i) => [(i % n) * 12 / n, Math.floor(i / n) * 12 / n, 12 / n, 12 / n]);
 const LAYOUTS = {"1": grid(1), "4": grid(2), "6": [[0,0,8,8],[8,0,4,4],[8,4,4,4],[0,8,4,4],[4,8,4,4],[8,8,4,4]], "9": grid(3), "16": grid(4)};
-let cameras = [], layout = "9", tiles = [], fit = new Set(), loaded = false, wallTouched = false, redraw = false, running = "";
+let cameras = [], layout = "9", tiles = [], fit = new Set(), quality = {}, loaded = false, wallTouched = false, redraw = false, running = "";
 
 async function call(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
@@ -199,6 +202,32 @@ function addChoice(cell, camera) {
   cell.append(note, row);
 }
 
+// Which stream a camera plays: Auto is Medium in a large tile and Low in a small one.
+function addQuality(cell, camera, big) {
+  const row = document.createElement("div"), note = document.createElement("div"), now = quality[camera.name] || "auto";
+  row.className = "choice";
+  note.className = "qnote";
+  [["auto", "Auto"], ["low", "Low"], ["medium", "Med"], ["high", "High"]].forEach(([value, label]) => {
+    const b = document.createElement("button"), has = value === "auto" || camera.qualities.includes(value);
+    b.textContent = label;
+    b.setAttribute("aria-pressed", now === value);
+    b.setAttribute("aria-label", `${value === "auto" ? "Auto" : value[0].toUpperCase() + value.slice(1)} stream for ${camera.name}`);
+    if (!has) { b.setAttribute("aria-disabled", "true"); b.title = `${camera.name} has no ${value} stream`; }
+    b.onclick = () => {
+      if (!has) return;
+      if (value === "auto") delete quality[camera.name]; else quality[camera.name] = value;
+      wallTouched = true;
+      drawWall();
+    };
+    row.appendChild(b);
+  });
+  if (now === "high") {
+    note.textContent = "High is often 2K or 4K. A Pi 4 can decode very few of these.";
+    note.classList.add("warn");
+  } else if (now === "auto") note.textContent = `Auto uses ${big ? "Medium" : "Low"} here, because this tile is ${big ? "large" : "small"}.`;
+  cell.append(row, note);
+}
+
 function drawWall() {
   const names = cameras.filter(c => c.usable).map(c => c.name);
   $("wall").textContent = "";
@@ -214,6 +243,7 @@ function drawWall() {
     cell.appendChild(pick);
     const camera = cameras.find(c => c.name === pick.value);
     if (camera && camera.shape) addChoice(cell, camera);
+    if (camera) addQuality(cell, camera, w > 4);
     $("wall").appendChild(cell);
   });
   const odd = cameras.filter(c => c.shape && tiles.slice(0, LAYOUTS[layout].length).includes(c.name));
@@ -424,6 +454,7 @@ function show(state) {
   if (redraw || ((!loaded || changed) && !wallTouched)) {
     redraw = false;
     fit = new Set(state.fit);
+    quality = {...(state.quality || {})};
     if (state.layout) {
       // a camera that has no stream now shows as Empty, so the list must say Empty too, or saving would be refused
       const usable = new Set(state.cameras.filter(c => c.usable).map(c => c.name));
@@ -461,7 +492,7 @@ $("connect").onclick = () => act($("connect"), "connectmsg", "Finding cameras. T
   $("key").value = "";
 });
 $("save").onclick = () => act($("save"), "savemsg", "Starting the wall.", "Saved.", async () => {
-  await call("/api/layout", {layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || ""), fit: [...fit]});
+  await call("/api/layout", {layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || ""), fit: [...fit], quality});
   wallTouched = false;
 });
 $("savelayout").onclick = () => {

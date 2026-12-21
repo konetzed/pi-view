@@ -10,6 +10,7 @@ home network: it speaks plain HTTP. It never sends the API key or a stream addre
   web.py code            print a one-time pairing code, for when you cannot see the TV
   web.py layouts         list the saved layouts
   web.py layout NAME     switch the wall to a saved layout
+  web.py quality [NAME low|medium|high|auto]   show, or set, which stream each camera uses
   web.py backup [FILE] [--with-key]   save the settings to a file (the API key only with --with-key)
   web.py restore FILE [--yes]         put a backup back and restart the wall
   web.py pairings        list the paired browsers
@@ -50,6 +51,7 @@ TIME = r"([01]\d|2[0-3]):[0-5]\d"  # a time of day for the TV schedule
 LAYOUT_TILES = {"1": 1, "4": 4, "6": 6, "9": 9, "16": 16}  # the shapes are in tiles.py and web/index.html
 NAME_MAX = 40  # longest name for a saved layout
 MAX_SAVED = 30  # most saved layouts
+QUALITIES = ("low", "medium", "high")  # the streams a camera can be set to; anything else is Auto
 CODE_LIFE = 600  # seconds a pairing code works
 SHOW_FOR = 120  # seconds the code stays on a set-up TV after someone asks for it
 LOOKUP_TIMEOUT = float(os.environ.get("PI_VIEW_LOOKUP_TIMEOUT", "300"))  # seconds a camera lookup may take
@@ -58,7 +60,7 @@ WAIT_FIRST, WAIT_MOST = 30, 3600  # seconds to wait after the first round of wro
 TRIES = 5  # wrong codes before a new one is made
 BACKUP_MAX = 200000  # bytes: the biggest file taken as a backup
 BACKUP_KEYS = ("console", "screen", "layout", "grid", "cameras", "fit", "cec_device", "cec_address", "savedLayouts",
-               "stopWhenTvOff", "autoRestart")  # the settings in config.json that a backup holds
+               "stopWhenTvOff", "autoRestart", "quality")  # the settings in config.json that a backup holds
 KEEP_IF_ABSENT = ("console", "screen", "cec_device", "cec_address")  # a backup without these leaves them as they are
 
 
@@ -104,6 +106,8 @@ def parse_backup(data):
         "cec_address": lambda v: isinstance(v, str) and re.fullmatch(r"\d{1,2}(\.\d{1,2}){3}", v),
         "stopWhenTvOff": lambda v: isinstance(v, bool),
         "autoRestart": lambda v: isinstance(v, bool),
+        "quality": lambda v: isinstance(v, dict) and len(v) <= 64 and all(
+            text(k, NAME_MAX) and k and v[k] in QUALITIES for k in v),
     }
     settings = {}
     for key in BACKUP_KEYS:
@@ -413,7 +417,9 @@ class Wall:
                 w, h = c["size"]
                 if abs(w / h - 16 / 9) > 0.02:
                     shape = round(w / h, 3)
-            out.append({"name": c.get("name", "").strip(), "usable": bool(c.get("streams")), "shape": shape})
+            streams = c.get("streams") if isinstance(c.get("streams"), dict) else {}
+            out.append({"name": c.get("name", "").strip(), "usable": bool(streams), "shape": shape,
+                        "qualities": [q for q in QUALITIES if streams.get(q)]})
         return out
 
     def timers(self):
@@ -501,6 +507,8 @@ class Wall:
             "layout": layout,
             "tiles": cfg.get("cameras") or [],
             "fit": cfg.get("fit") or [],
+            "quality": {k: v for k, v in (cfg.get("quality") or {}).items() if v in QUALITIES}
+            if isinstance(cfg.get("quality"), dict) else {},
             "saved": self.listing(cfg),
             "cameras": self.cameras(),
             "tv": self.timers(),
@@ -561,17 +569,61 @@ class Wall:
             raise Problem("That does not fit the layout.")
         return layout, padded(tiles, LAYOUT_TILES[layout]), sorted({str(n) for n in fit} & usable)
 
-    def apply(self, layout, tiles, fit):
+    def checked_quality(self, quality):
+        """The page's stream choices as {camera: low|medium|high}, or None to leave the saved ones alone."""
+        if quality is None:
+            return None
+        if not isinstance(quality, dict) or len(quality) > 64:
+            raise Problem("Those stream choices do not look right.")
+        have = {c["name"]: c["qualities"] for c in self.cameras() if c["usable"]}
+        out = {}
+        for name, value in quality.items():
+            if value == "auto":
+                continue
+            if value not in QUALITIES:
+                raise Problem("Choose Auto, Low, Medium or High.")
+            if name in have:  # a camera that is gone from Protect keeps nothing
+                if value not in have[name]:
+                    raise Problem(f"{name} has no {value} stream.")
+                out[str(name)] = value
+        return out
+
+    def apply(self, layout, tiles, fit, quality=None):
         cfg = read_json(CONFIG, {})
         cfg.update(layout=layout, cameras=tiles, fit=fit)
+        if quality is not None:
+            if quality:
+                cfg["quality"] = quality
+            else:
+                cfg.pop("quality", None)
         cfg.pop("grid", None)
         write_private(CONFIG, json.dumps(cfg, indent=2))
         with contextlib.suppress(OSError):  # per-tile overrides belong to the old arrangement
             os.replace(f"{STATE}/variants.json", f"{STATE}/variants.json.old")
         self.restart()
 
-    def layout(self, layout, tiles, fit=()):
-        self.apply(*self.checked(layout, tiles, fit))
+    def layout(self, layout, tiles, fit=(), quality=None):
+        self.apply(*self.checked(layout, tiles, fit), quality=self.checked_quality(quality))
+
+    def set_quality(self, name, value):
+        """Set one camera's stream and restart the wall (the command line's way of what the page does)."""
+        found = next((c for c in self.cameras() if c["usable"] and c["name"].lower() == str(name).strip().lower()), None)
+        if not found:
+            raise Problem(f"No camera called {name} with a stream. See pi-view quality.")
+        if value != "auto" and value not in found["qualities"]:
+            raise Problem(f"{found['name']} has no {value} stream (it has {', '.join(found['qualities'])}).")
+        cfg = read_json(CONFIG, {})
+        quality = {k: v for k, v in (cfg.get("quality") if isinstance(cfg.get("quality"), dict) else {}).items()
+                   if k != found["name"] and v in QUALITIES}
+        if value != "auto":
+            quality[found["name"]] = value
+        if quality:
+            cfg["quality"] = quality
+        else:
+            cfg.pop("quality", None)
+        write_private(CONFIG, json.dumps(cfg, indent=2))
+        self.restart()
+        return found["name"]
 
     # ---- saved layouts: a name for a shape, the camera in each tile and Fill or Fit
 
@@ -910,7 +962,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401, {"error": "Pair this browser first."})
             actions = {
                 "/api/connect": lambda: self.wall.connect(body.get("console", ""), body.get("key", "")),
-                "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles"), body.get("fit", [])),
+                "/api/layout": lambda: self.wall.layout(body.get("layout"), body.get("tiles"), body.get("fit", []),
+                                                        body.get("quality")),
                 "/api/layout-save": lambda: self.wall.save_layout(body.get("name"), body.get("layout"), body.get("tiles"),
                                                                   body.get("fit", [])),
                 "/api/layout-use": lambda: self.wall.use_layout(body.get("name")),
@@ -958,6 +1011,24 @@ def command(args):
         for p in saved:
             print(f"{p['name']:<{width}}  {p['cameras']} camera{'' if p['cameras'] == 1 else 's'}"
                   f"{'  (showing now)' if p['current'] else ''}")
+    elif args[:1] == ["quality"] and len(args) in (1, 3):
+        wall = Wall()
+        if len(args) == 3:
+            if args[2] not in (*QUALITIES, "auto"):
+                sys.exit("pi-view quality NAME low|medium|high|auto")
+            try:
+                name = wall.set_quality(args[1], args[2])
+            except Problem as e:
+                sys.exit(str(e))
+            return print(f"{name} is now on {'Auto' if args[2] == 'auto' else args[2].capitalize()}. The wall is restarting.")
+        chosen = read_json(CONFIG, {}).get("quality")
+        chosen = chosen if isinstance(chosen, dict) else {}
+        cams = [c for c in wall.cameras() if c["usable"]]
+        width = max((len(c["name"]) for c in cams), default=0)
+        for c in cams:
+            print(f"{c['name']:<{width}}  {chosen.get(c['name'], 'auto'):<7}  (has {', '.join(c['qualities'])})")
+        if cams:
+            print("\nAuto is Medium in a large tile and Low in a small one.")
     elif len(args) >= 2 and args[0] == "layout":
         try:
             done = Wall().use_layout(" ".join(args[1:]))

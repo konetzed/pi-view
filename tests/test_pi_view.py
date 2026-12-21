@@ -413,6 +413,36 @@ with open("{self.home}/sudo.calls", "a") as f:
         cropped = {line.split("--title=pi-view-")[1].split()[0]: "--panscan=1.0" in line for line in lines}
         self.assertEqual(cropped, {"1": True, "2": False, "3": True, "4": True})
 
+    def players_urls(self, quality):
+        """Start the six-tile wall (cam 0 in the large tile) and return what each tile plays, as a part of its address."""
+        base = f"{self.home}/.config/pi-view"
+        with open(f"{base}/config.json", "w") as f:
+            json.dump({"layout": "6", "cameras": ["cam 0", "cam 1", "cam 2", "cam 3", "", ""], **quality}, f)
+        with open(f"{base}/streams.json", "w") as f:
+            json.dump({"cameras": [{"name": f"cam {i}", "streams": {q: f"rtsp://192.0.2.1:7447/c{i}-{q}" for q in
+                                   (("low", "medium", "high") if i < 3 else ("low",))}} for i in range(4)]}, f)
+        r = self.tiles("start", "low", "no")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.addCleanup(self.tiles, "stop")
+        time.sleep(1)
+        with open(f"{self.home}/mpv.args") as f:
+            lines = f.read().splitlines()
+        return {line.split("--title=pi-view-")[1].split()[0]: line.split()[-1].split("/")[-1].split("?")[0] for line in lines}
+
+    def test_auto_is_medium_in_a_large_tile_and_low_in_a_small_one(self):
+        self.assertEqual(self.players_urls({}), {"1": "c0-medium", "2": "c1-low", "3": "c2-low", "4": "c3-low"})
+
+    def test_a_camera_plays_the_stream_it_is_set_to(self):
+        urls = self.players_urls({"quality": {"cam 0": "low", "cam 1": "high", "cam 2": "medium", "cam 3": "high"}})
+        # cam 0 is in the large tile but chose Low; cam 3 has no High stream, so it keeps what it has
+        self.assertEqual(urls, {"1": "c0-low", "2": "c1-high", "3": "c2-medium", "4": "c3-low"})
+
+    def test_a_setting_that_is_not_a_stream_is_ignored(self):
+        urls = self.players_urls({"quality": {"cam 0": "ultra", "cam 1": 5}})
+        self.assertEqual(urls, {"1": "c0-medium", "2": "c1-low", "3": "c2-low", "4": "c3-low"})
+        urls_again = self.players_urls({"quality": ["cam 0"]})
+        self.assertEqual(urls_again["1"], "c0-medium")
+
     def test_picture_sizes_are_read_from_snapshots(self):
         with open(f"{self.home}/.config/pi-view/api-key", "w") as f:
             f.write("test-key\n")

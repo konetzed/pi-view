@@ -48,6 +48,11 @@ COMMANDS = {
                "Switches to the saved layout called NAME (see 'pi-view layouts'; capitals do not matter, and a name with\n"
                "spaces works with or without quotes). The wall restarts, closing the tiles one at a time. A camera that\n"
                "UniFi Protect no longer has leaves its tile empty, and this says so."),
+    "quality": ("quality [NAME low|medium|high|auto]", "show or set which stream each camera uses",
+                "With no arguments, lists each camera with its stream (auto, low, medium or high) and the streams it has.\n"
+                "With a camera's name and a stream, sets that camera and restarts the wall. Auto is Medium in a large tile\n"
+                "and Low in a small one. High is often 2K or 4K, and a Pi 4 can decode very few such streams. A name with\n"
+                "spaces needs quotes: pi-view quality \"Front door\" medium."),
     "backup": ("backup [FILE] [--with-key]", "save the settings to a file",
                "Writes the layout, saved layouts, which camera sits where, Fill or Fit, the TV times and the other settings\n"
                "to a file (pi-view-backup-DATE.json in this folder, or FILE). Paired browsers are never included.\n\n"
@@ -84,7 +89,7 @@ COMMANDS = {
 }
 GROUPS = [("Looking", ["status", "health", "stats", "drops", "problems"]),
           ("Debugging", ["debug", "restart-check"]),
-          ("The wall and the TV", ["restart", "layouts", "layout", "backup", "restore", "stop", "start", "tv"]),
+          ("The wall and the TV", ["restart", "layouts", "layout", "quality", "backup", "restore", "stop", "start", "tv"]),
           ("Pairing a browser", ["code", "pairings", "unpair"]),
           ("Versions", ["version", "check", "upgrade", "rollback"])]
 
@@ -141,7 +146,7 @@ def main(args):
     cmd, rest = (args[0] if args else "help"), args[1:]
     simple = {
         "health": ("tiles.py", ["health"]), "stats": ("tiles.py", ["stats"]),
-        "layouts": ("web.py", ["layouts"]), "layout": ("web.py", ["layout"]),
+        "layouts": ("web.py", ["layouts"]), "layout": ("web.py", ["layout"]), "quality": ("web.py", ["quality"]),
         "backup": ("web.py", ["backup"]), "restore": ("web.py", ["restore"]),
         "code": ("web.py", ["code"]), "pairings": ("web.py", ["pairings"]), "unpair": ("web.py", ["unpair"]),
         "debug": ("debug.py", ["bundle"]), "problems": ("debug.py", ["problems"]),
@@ -165,6 +170,8 @@ def main(args):
             sys.exit("pi-view unpair ID|all  (see pi-view pairings)")
         if cmd == "layout" and not rest:
             sys.exit("pi-view layout NAME  (see pi-view layouts)")
+        if cmd == "quality" and len(rest) not in (0, 2):
+            sys.exit("pi-view quality [NAME low|medium|high|auto]")
         if cmd == "restore" and not [a for a in rest if a != "--yes"]:
             sys.exit("pi-view restore FILE  (see pi-view backup)")
         if cmd == "tv" and rest not in (["on"], ["off"], ["status"]):
