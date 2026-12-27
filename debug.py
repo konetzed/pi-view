@@ -6,6 +6,7 @@
   debug.py bundle [--no-names]   save a debug bundle (a zip) and print where it is
   debug.py problems              list what pi-view has noticed, and what it did about it
   debug.py restart-check         say whether this Pi may restart itself
+  debug.py display               say whether the Pi can see a screen on its HDMI ports
 
 These are what "pi-view debug", "pi-view problems" and "pi-view restart-check" run.
 
@@ -14,6 +15,7 @@ address, key, network address and name in it is replaced by a label such as <url
 says which camera each label is; leave that file out (or use --no-names) to keep the camera names to yourself.
 """
 import contextlib
+import glob
 import json
 import os
 import re
@@ -34,6 +36,17 @@ KEEP_BUNDLES = 12
 KEEP_PROBLEMS = 50
 REBOOT = ["/usr/bin/systemctl", "reboot"]
 FORCE = ["/usr/bin/systemctl", "reboot", "--force", "--force"]
+
+
+def display():
+    """Whether the Pi can see a screen: "ok", "none" (every HDMI port says disconnected) or "?" (nothing to ask)."""
+    states = []
+    for path in sorted(glob.glob(f"{os.environ.get('PI_VIEW_DRM', '/sys/class/drm')}/card*-HDMI-A-*/status")):
+        with contextlib.suppress(OSError), open(path) as f:
+            states.append(f.read().strip())
+    if "connected" in states:
+        return "ok"
+    return "none" if states and all(s == "disconnected" for s in states) else "?"
 
 
 def read_json(path, default):
@@ -323,6 +336,8 @@ def summary(reason):
         "services: " + "  ".join(f"{u}={run(['systemctl', '--user', 'is-active', u + '.service']).strip()}"
                                  for u in ("pi-view", "pi-view-web")),
         "tv off now: " + ("yes" if os.path.exists(f"{STATE}/tv-off") else "no"),
+        {"ok": "screen: seen on an HDMI port", "none": "screen: none seen on any HDMI port (check the cable and the TV's power)",
+         "?": "screen: unknown"}[display()],
         "",
         "tiles now:",
     ]
@@ -584,6 +599,8 @@ def main(args):
             sys.exit(f"pi-view: {e}")
     elif args == ["problems"]:
         print(describe(problems()) or "Nothing has gone wrong that pi-view noticed.", end="")
+    elif args == ["display"]:
+        print(display())
     elif args == ["restart-check"]:
         print("This Pi may restart itself." if can_restart() else "This Pi may not restart itself yet: run install.sh again.")
     else:

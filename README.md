@@ -118,6 +118,11 @@ The same page shows how many tiles are playing, and can restart, check for updat
 After an upgrade it lists what changed (from `CHANGELOG.md`) and asks you to reload. To pair another
 browser later, use "Show code on TV".
 
+If the Pi cannot see a screen on either HDMI port (a loose cable, or a TV with no power), the status box says
+**No display detected** in red, and so does `pi-view status`. Nothing can play without a screen, so the wall stays
+at 0 tiles, and an upgrade started in that state is rolled back. The message is left out while the TV is off on
+purpose, because some TVs stop answering in standby. Debug bundles record it too.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/status-dark.png">
   <img src="docs/images/status.png" alt="The status box: tiles playing, temperature, drops today, version, and the update buttons" width="520">

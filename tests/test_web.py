@@ -64,6 +64,7 @@ class Web(unittest.TestCase):
         self.script("hostname", 'echo "192.0.2.50 10.0.0.5 fd00::1"')
         self.script("sudo", '[ ! -e "$HOME/no-sudo" ]')  # may restart the Pi without a password, unless that file is there
         self.script("dmesg", 'echo "[    1.000000] boot"')
+        os.makedirs(f"{self.home}/drm")  # the kernel's list of HDMI ports; a test adds one
         # the TV: remembers what it was last told, answers a power question, and can be made slow
         self.script("cec-ctl", 'echo "$*" >>"$HOME/cec.calls"\n[ -e "$HOME/slow" ] && sleep 2\ncase "$*" in\n'
                     '*--standby*) echo standby >"$HOME/tvstate";;\n*--image-view-on*) echo on >"$HOME/tvstate";;\n'
@@ -71,7 +72,7 @@ class Web(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", PI_VIEW_PORT=str(self.port), PI_VIEW_PACE="0.01",
+        env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", PI_VIEW_PORT=str(self.port), PI_VIEW_PACE="0.01", PI_VIEW_DRM=f"{self.home}/drm",
                    PATH=f"{self.home}/bin:{os.environ['PATH']}")
         self.app, self.env = app, env
         self.server = subprocess.Popen([sys.executable, "-I", f"{app}/web.py"], env=env, start_new_session=True)
@@ -906,6 +907,48 @@ class Web(unittest.TestCase):
         self.pair()
         state = json.loads(self.ask("/api/state")[1])
         self.assertEqual((state["layout"], state["tiles"]), ("9", ["b", "a"]))
+
+    def screen(self, *states):
+        """Make the Pi see HDMI ports in these states, such as screen("disconnected", "disconnected")."""
+        shutil.rmtree(f"{self.home}/drm", ignore_errors=True)
+        for i, state in enumerate(states, 1):
+            os.makedirs(f"{self.home}/drm/card1-HDMI-A-{i}")
+            with open(f"{self.home}/drm/card1-HDMI-A-{i}/status", "w") as f:
+                f.write(state + "\n")
+        os.makedirs(f"{self.home}/drm", exist_ok=True)
+
+    def test_the_page_says_when_no_display_is_detected(self):
+        self.pair()
+        shown = lambda: json.loads(self.ask("/api/state")[1])["status"]["display"]
+        self.assertEqual(shown(), "?")  # no ports to ask: say nothing
+        self.screen("disconnected", "disconnected")
+        self.assertEqual(shown(), "none")
+        self.screen("disconnected", "connected")
+        self.assertEqual(shown(), "ok")
+        # a TV that was switched off on purpose may stop answering, and that is no problem
+        self.screen("disconnected", "disconnected")
+        os.makedirs(f"{self.home}/.local/state/pi-view", exist_ok=True)
+        open(f"{self.home}/.local/state/pi-view/tv-off", "w").close()
+        self.assertEqual(shown(), "?")
+        os.remove(f"{self.home}/.local/state/pi-view/tv-off")
+        self.assertEqual(shown(), "none")
+        with open(f"{REPO}/web/index.html") as f:
+            page = f.read()
+        for mark in ("No display detected", "check the HDMI cable and that the TV has power"):
+            self.assertIn(mark, page)
+
+    def test_pi_view_status_says_when_no_display_is_detected(self):
+        self.screen("disconnected", "disconnected")
+        status = lambda: subprocess.run([sys.executable, f"{REPO}/pi-view", "status"], env=self.env, capture_output=True, text=True, timeout=120).stdout
+        self.assertIn("No display detected on either HDMI port", status())
+        self.screen("connected")
+        self.assertNotIn("No display", status())
+        self.screen("disconnected", "disconnected")
+        os.makedirs(f"{self.home}/.local/state/pi-view", exist_ok=True)
+        open(f"{self.home}/.local/state/pi-view/tv-off", "w").close()  # off on purpose
+        out = status()
+        self.assertNotIn("No display", out)
+        self.assertIn("The TV is off by the schedule", out)
 
     def wait_for_tv(self):
         """The state of the TV buttons once the one that was pressed has finished."""

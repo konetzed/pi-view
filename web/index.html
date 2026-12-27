@@ -502,8 +502,10 @@ function show(state) {
   showSaved(state.saved || []);
   $("layoutblock").hidden = !cameras.some(c => c.usable);
   $("statusblock").hidden = !state.configured;
-  $("playing").textContent = !s.running ? "The wall is stopped" : s.tvOff && state.tv.stopCameras ? "Cameras stopped while the TV is off" : s.playing ? `${s.playing[0]} of ${s.playing[1]} tiles playing` : "The wall is starting";
-  $("facts").textContent = [s.temp === null ? "" : `${s.temp} °C`, s.drops ? `${s.drops} drops today` : "no drops today", s.tvOff ? "TV off by schedule" : "TV on"].filter(Boolean).join(" · ");
+  const noScreen = s.display === "none";
+  $("playing").className = noScreen ? "err" : "";
+  $("playing").textContent = noScreen ? "No display detected" : !s.running ? "The wall is stopped" : s.tvOff && state.tv.stopCameras ? "Cameras stopped while the TV is off" : s.playing ? `${s.playing[0]} of ${s.playing[1]} tiles playing` : "The wall is starting";
+  $("facts").textContent = [noScreen ? "check the HDMI cable and that the TV has power" : "", s.temp === null ? "" : `${s.temp} °C`, s.drops ? `${s.drops} drops today` : "no drops today", s.tvOff ? "TV off by schedule" : "TV on"].filter(Boolean).join(" · ");
   const newer = s.latest && after(s.latest, s.version);
   $("version").textContent = `pi-view ${s.version}` + (newer ? ` · ${s.latest} available` : s.checkError ? " · could not check for updates" : "");
   $("version").title = s.checkError || "";

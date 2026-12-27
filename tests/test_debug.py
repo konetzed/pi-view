@@ -130,6 +130,38 @@ open("{self.home}/sudo.calls", "a").write(" ".join(sys.argv[1:]) + "\\n")''')
         for name in NAMES:
             self.assertNotIn(name, files["config.txt"])
 
+    def screens(self, **ports):
+        """HDMI ports as the kernel lists them, such as screens(**{"card1-HDMI-A-1": "connected"})."""
+        drm = f"{self.home}/drm"
+        shutil.rmtree(drm, ignore_errors=True)
+        os.makedirs(drm)
+        for port, state in ports.items():
+            os.makedirs(f"{drm}/{port}")
+            put(f"{drm}/{port}/status", state + "\n")
+        os.environ["PI_VIEW_DRM"] = drm
+        self.addCleanup(os.environ.pop, "PI_VIEW_DRM", None)
+
+    def test_the_pi_knows_whether_it_can_see_a_screen(self):
+        self.screens()  # nothing to ask, as on a computer that is not a Pi
+        self.assertEqual(self.d.display(), "?")
+        self.screens(**{"card1-HDMI-A-1": "disconnected", "card1-HDMI-A-2": "disconnected"})
+        self.assertEqual(self.d.display(), "none")
+        self.screens(**{"card1-HDMI-A-1": "disconnected", "card1-HDMI-A-2": "connected"})
+        self.assertEqual(self.d.display(), "ok")
+        self.screens(**{"card1-HDMI-A-1": "unknown"})
+        self.assertEqual(self.d.display(), "?")  # not being sure is not a warning
+        self.screens(**{"card1-DSI-1": "disconnected"})
+        self.assertEqual(self.d.display(), "?")  # only HDMI ports count
+        r = subprocess.run([sys.executable, "-I", f"{REPO}/debug.py", "display"], env=dict(self.env, PI_VIEW_DRM=f"{self.home}/drm"),
+                           capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "?"))
+
+    def test_a_bundle_says_whether_a_screen_was_seen(self):
+        self.screens(**{"card1-HDMI-A-1": "disconnected", "card1-HDMI-A-2": "disconnected"})
+        self.assertIn("screen: none seen on any HDMI port", self.bundle()[1]["summary.txt"])
+        self.screens(**{"card1-HDMI-A-1": "connected"})
+        self.assertIn("screen: seen on an HDMI port", self.bundle()[1]["summary.txt"])
+
     def test_bundle_can_leave_the_names_out(self):
         path, files = self.bundle(names=False)
         for name in NAMES:

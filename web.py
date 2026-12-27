@@ -481,6 +481,8 @@ class Wall:
             "temp": temp,
             "drops": drops,
             "tvOff": os.path.exists(f"{STATE}/tv-off"),
+            # whether the Pi sees a screen; a TV that was switched off on purpose may hide from it, so say nothing then
+            "display": "?" if os.path.exists(f"{STATE}/tv-off") else debugger().display(),
             "version": version,
             "latest": latest,
             "checkError": check_error,

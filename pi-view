@@ -132,6 +132,8 @@ def status():
     if wall == "active":
         print(" ".join(say([sys.executable, "-I", f"{HERE}/tiles.py", "health"])))
     print("The TV is " + ("off by the schedule" if os.path.exists(f"{STATE}/tv-off") else "on"))
+    if not os.path.exists(f"{STATE}/tv-off") and say([sys.executable, "-I", f"{HERE}/debug.py", "display"])[0] == "none":
+        print("No display detected on either HDMI port: check the cable and that the TV has power")
     lines = subprocess.run([sys.executable, "-I", f"{HERE}/debug.py", "problems"], capture_output=True, text=True).stdout.strip().splitlines()
     print("Last problem: " + (lines[-1] if lines and not lines[0].startswith("Nothing") else "none"))
 

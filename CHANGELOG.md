@@ -2,6 +2,10 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.12
+- The status box says "No display detected" when the Pi sees no screen on either HDMI port
+- pi-view status says the same, and debug bundles record whether a screen was seen
+
 ## 0.3.11
 - New buttons on the page: turn the TV on, turn it off, switch it to this Pi, and check its power state
 - Which HDMI port the Pi is plugged into can be picked on the page
