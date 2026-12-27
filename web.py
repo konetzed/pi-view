@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -51,6 +52,10 @@ TIME = r"([01]\d|2[0-3]):[0-5]\d"  # a time of day for the TV schedule
 LAYOUT_TILES = {"1": 1, "4": 4, "6": 6, "9": 9, "16": 16}  # the shapes are in tiles.py and web/index.html
 NAME_MAX = 40  # longest name for a saved layout
 MAX_SAVED = 30  # most saved layouts
+TV_NOW = {"on": "on", "off": "off", "input": "input", "check": "status"}  # the page's buttons, and the tv.py command each runs
+TV_WAIT = 240  # seconds a TV command may take: turning it on retries for about a minute
+TV_BUSY = {"on": "Turning the TV on. This takes a little while.", "off": "Putting the TV in standby.",
+           "input": "Switching the TV to this Pi.", "check": "Asking the TV."}
 QUALITIES = ("low", "medium", "high")  # the streams a camera can be set to; anything else is Auto
 CODE_LIFE = 600  # seconds a pairing code works
 SHOW_FOR = 120  # seconds the code stays on a set-up TV after someone asks for it
@@ -393,6 +398,8 @@ class Wall:
         self.cache = {}
         self.cache_lock = threading.Lock()  # polls that arrive together must not all do the slow work
         self.cache_locks = {}
+        self.tv_lock = threading.Lock()
+        self.tv_job = {"busy": "", "result": "", "ok": True}  # the TV button that is working now, or the last one's result
 
     def cached(self, name, life, work):
         value, at = self.cache.get(name, (None, 0))
@@ -512,6 +519,7 @@ class Wall:
             "saved": self.listing(cfg),
             "cameras": self.cameras(),
             "tv": self.timers(),
+            "tvNow": self.tv_now_state(cfg),
             "clock": clock(),
             "status": self.status(),
             "problems": self.problems(),
@@ -795,6 +803,60 @@ class Wall:
             if os.path.exists(f"{STATE}/tv-off"):  # do not leave the TV dark with nothing to wake it
                 subprocess.run([sys.executable, "-I", f"{HERE}/tv.py", "on"], capture_output=True, timeout=120)
 
+    # ---- the TV right now: the same CEC commands as the timers, started by a button
+
+    def tv_now_state(self, cfg):
+        with self.tv_lock:
+            job = dict(self.tv_job)
+        address = cfg.get("cec_address")
+        address = address if isinstance(address, str) and re.fullmatch(r"\d{1,2}(\.\d{1,2}){3}", address) else "1.0.0.0"
+        port = re.fullmatch(r"([1-4])\.0\.0\.0", address)
+        return {"busy": job["busy"], "result": job["result"], "ok": job["ok"], "last": last_tv_change(),
+                "port": int(port.group(1)) if port else None, "address": address}
+
+    def tv_now(self, action):
+        """Start one of the TV buttons. It runs on its own, because turning the TV on can take a minute."""
+        if not isinstance(action, str) or action not in TV_NOW:
+            raise Problem("Pick Turn on, Turn off, Switch to this Pi or Check.")
+        if not shutil.which("cec-ctl"):
+            raise Problem("cec-ctl is not installed, so the Pi cannot talk to the TV. Run install.sh again.")
+        with self.tv_lock:
+            if self.tv_job["busy"]:
+                raise Problem("The TV is busy. Wait for it to finish.")
+            self.tv_job = {"busy": action, "result": "", "ok": True}
+        threading.Thread(target=self.tv_run, args=(action,), daemon=True).start()
+
+    def tv_run(self, action):
+        ok, result = True, ""
+        try:
+            r = subprocess.run([sys.executable, "-I", f"{HERE}/tv.py", TV_NOW[action]], capture_output=True, text=True,
+                               timeout=TV_WAIT, env=dict(os.environ, PI_VIEW_BY="the web page"))
+            lines = r.stdout.split()
+            if r.returncode:
+                ok, result = False, "The TV command failed. Run pi-view tv status on the Pi to see why."
+            elif action == "check":
+                state = lines[-1] if lines else "no-reply"
+                result = {"on": "The TV says it is on.", "standby": "The TV says it is in standby.",
+                          "no-reply": "The TV did not answer. Is HDMI-CEC switched on in its settings?"}.get(
+                              state, f"The TV says {state}.")
+                ok = state != "no-reply"
+            else:
+                result = last_tv_change() or "Done."
+        except subprocess.TimeoutExpired:
+            ok, result = False, "The TV did not finish in time. Run pi-view tv status on the Pi."
+        except OSError:
+            ok, result = False, "The TV command could not be started."
+        with self.tv_lock:
+            self.tv_job = {"busy": "", "result": result, "ok": ok}
+
+    def tv_port(self, port):
+        """Which HDMI port of the TV the Pi is plugged into, for the button that switches the TV to it."""
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 4:
+            raise Problem("Pick HDMI 1, 2, 3 or 4.")
+        cfg = read_json(CONFIG, {})
+        cfg["cec_address"] = f"{port}.0.0.0"
+        write_private(CONFIG, json.dumps(cfg, indent=2))
+
     def auto_restart(self, enabled):
         if not isinstance(enabled, bool):
             raise Problem("Say on or off.")
@@ -834,6 +896,30 @@ class Wall:
              *(["rollback"] if rollback else [])], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             raise Problem("An upgrade is already running, or it could not be started.")
+
+
+def last_tv_change():
+    """The last line of tv.log in plain words, such as: Turned on at 08:00:12, the TV said on."""
+    try:
+        with open(f"{STATE}/tv.log", "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) \S+ (on|off|input): (.*)", line)
+        if not m:
+            continue
+        day, at, what, rest = m.groups()
+        said = re.match(r"TV reports (\S+) after", rest)
+        text = {"on": "Turned on", "off": "Turned off", "input": "Switched the TV to the Pi"}[what] + f" at {at}"
+        if day != time.strftime("%F"):
+            text += f" on {day}"
+        if said and what != "input":
+            text += f", the TV said {said.group(1)}"
+        return text + (". From this page." if "(from the web page)" in rest else ".")
+    return ""
 
 
 def clock():
@@ -968,6 +1054,8 @@ class Handler(BaseHTTPRequestHandler):
                                                                   body.get("fit", [])),
                 "/api/layout-use": lambda: self.wall.use_layout(body.get("name")),
                 "/api/layout-delete": lambda: self.wall.delete_layout(body.get("name")),
+                "/api/tv-now": lambda: self.wall.tv_now(body.get("action")),
+                "/api/tv-port": lambda: self.wall.tv_port(body.get("port")),
                 "/api/tv": lambda: self.wall.tv(bool(body.get("enabled")), body.get("off", ""), body.get("on", ""),
                                                 bool(body.get("stopCameras"))),
                 "/api/restore-check": lambda: self.wall.restore_check(body.get("backup")),

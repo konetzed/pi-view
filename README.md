@@ -93,7 +93,10 @@ Then, on the page:
    layouts, and a backup holds it. A camera shows only the streams Protect says it has. High is often 2K or 4K, and a
    Pi 4 can decode very few of those (see the table below), so the page warns you. From a shell: `pi-view quality`
    lists the choices and `pi-view quality "Front door" medium` sets one.
-3. **TV schedule:** set when the TV goes off and on.
+3. **TV schedule:** set when the TV goes off and on. Under it, **TV right now** has buttons to turn the TV on, turn it
+   off, switch it to this Pi's input, and check what it says its power state is. They send the same HDMI-CEC
+   commands as the timers, and a button that is working greys out the others. Which HDMI port the Pi is plugged
+   into is set there too (HDMI 1 to 4).
 
    <picture>
      <source media="(prefers-color-scheme: dark)" srcset="docs/images/tv-schedule-dark.png">
@@ -233,6 +236,13 @@ By default the cameras keep playing while the TV is off, so the Pi keeps decodin
 **Stop the cameras while the TV is off** on the page to close them at night and start them again when the TV
 wakes (about ten seconds after). While they are stopped the page says so, and an upgrade is not judged by tiles
 playing.
+
+**TV right now** on the page, or `pi-view tv on`, `tv off`, `tv input` and `tv status` in a shell, do the same by
+hand. *Turn on* wakes the TV and switches it to the Pi's input; *Turn off* puts it in standby, and stops the cameras
+if the box above is ticked; *Switch to this Pi* only sends the input, for a TV that woke on the wrong one. The
+input is the HDMI port you pick on the page (`cec_address` in `config.json`: `1.0.0.0` is HDMI 1, `2.0.0.0` HDMI 2,
+and so on). A Pi behind an amplifier has a longer address, which only `config.json` can hold. The result of each
+press is also a line in `~/.local/state/pi-view/tv.log`.
 
 ## Making a release
 

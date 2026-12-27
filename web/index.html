@@ -121,6 +121,16 @@ button:disabled{opacity:.5;cursor:default}
 <p class="note" id="clock"></p>
 <p class="err" id="clockwarn" hidden></p>
 <div class="row"><button id="savetv">Save times</button><span id="tvmsg"></span></div>
+<h3 style="font-size:14px;font-weight:500;margin:16px 0 6px;padding-top:12px;border-top:0.5px solid var(--line, rgba(128,128,128,.3))">TV right now</h3>
+<div class="row">
+<button id="tvnow-on" data-act="on">Turn on</button>
+<button id="tvnow-off" data-act="off">Turn off</button>
+<button id="tvnow-input" data-act="input">Switch to this Pi</button>
+<button id="tvnow-check" data-act="check">Check</button>
+</div>
+<p id="tvnowmsg" class="note" role="status"></p>
+<div class="row">The Pi is plugged into <select id="tvport" aria-label="HDMI port the Pi is plugged into"><option value="1">HDMI 1</option><option value="2">HDMI 2</option><option value="3">HDMI 3</option><option value="4">HDMI 4</option></select> <button id="savetvport">Save</button><span id="tvportmsg"></span></div>
+<p class="note">Turn on and Switch to this Pi send the TV to that input. Turn off also stops the cameras if the box above is ticked, the same as the schedule.</p>
 </section>
 
 <h2>4. Problems and debug</h2>
@@ -434,6 +444,31 @@ function showProblems(state) {
   $("crashedok").onclick = () => { localStorage.setItem("seenRestart", String(last.at)); $("crashed").hidden = true; };
 }
 
+const TV_BUSY = {on: "Turning the TV on. This takes a little while.", off: "Putting the TV in standby.", input: "Switching the TV to this Pi.", check: "Asking the TV."};
+let tvTimer = 0, tvWorking = false;
+
+function showTvNow(t) {
+  tvWorking = !!t.busy;
+  document.querySelectorAll("[data-act]").forEach(b => { b.disabled = tvWorking; });
+  if (tvWorking) say("tvnowmsg", TV_BUSY[t.busy] || "Working.", true);
+  else if (t.result) say("tvnowmsg", t.result, t.ok);
+  else say("tvnowmsg", t.last, true);
+  const select = $("tvport");
+  select.querySelectorAll("[data-other]").forEach(o => o.remove());
+  if (t.port === null) {  // the Pi sits behind something, so the port is a longer address set in config.json
+    const other = new Option(`Other (${t.address})`, "");
+    other.dataset.other = "1";
+    select.add(other);
+  }
+  if (!loaded || !$("savetvport").dataset.touched) select.value = t.port === null ? "" : String(t.port);
+  if (tvWorking) watchTv();
+}
+
+function watchTv() {  // a TV command can take a minute, so look more often than usual until it is done
+  clearTimeout(tvTimer);
+  tvTimer = setTimeout(refresh, 2000);
+}
+
 function show(state) {
   $("pairing").hidden = state.paired;
   $("app").hidden = !state.paired;
@@ -448,6 +483,7 @@ function show(state) {
     $("on").value = state.tv.on;
     $("stopcams").checked = state.tv.stopCameras;
   }
+  showTvNow(state.tvNow);
   showClock(state.clock);
   showProblems(state);
   $("key").placeholder = state.hasKey ? "Saved. Leave empty to keep it." : "";
@@ -500,6 +536,19 @@ $("savelayout").onclick = () => {
   act($("savelayout"), "layoutmsg", "Saving.", "Saved.", () => call("/api/layout-save", {name: $("layoutname").value, layout, tiles: LAYOUTS[layout].map((_, i) => tiles[i] || ""), fit: [...fit]}));
 };
 $("layoutname").oninput = () => { $("layoutmsg").textContent = ""; };
+document.querySelectorAll("[data-act]").forEach(b => {
+  b.onclick = async () => {
+    say("tvnowmsg", "Sending.", true);
+    try { await call("/api/tv-now", {action: b.dataset.act}); } catch (e) { return say("tvnowmsg", e.message, false); }
+    await refresh();
+  };
+});
+$("tvport").onchange = () => { $("savetvport").dataset.touched = "1"; };
+$("savetvport").onclick = () => act($("savetvport"), "tvportmsg", "Saving.", "Saved.", async () => {
+  if (!$("tvport").value) throw new Error("Pick HDMI 1, 2, 3 or 4.");
+  await call("/api/tv-port", {port: Number($("tvport").value)});
+  delete $("savetvport").dataset.touched;
+});
 $("savetv").onclick = () => act($("savetv"), "tvmsg", "Saving.", "Saved.", () => call("/api/tv", {enabled: $("tvon").checked, off: $("off").value, on: $("on").value, stopCameras: $("stopcams").checked}));
 $("restart").onclick = () => act($("restart"), "statusmsg", "Restarting.", "Restarted.", () => call("/api/restart", {}));
 $("upgrade").onclick = () => act($("upgrade"), "statusmsg", "Starting.", "Upgrading. The wall restarts in a moment.", () => call("/api/upgrade", {}));

@@ -2,6 +2,12 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.11
+- New buttons on the page: turn the TV on, turn it off, switch it to this Pi, and check its power state
+- Which HDMI port the Pi is plugged into can be picked on the page
+- New command: pi-view tv input switches the TV to the Pi without changing its power
+- The page shows what the TV said and when it last changed
+
 ## 0.3.10
 - Each camera has a Stream choice on the page: Auto, Low, Medium or High
 - A camera shows only the streams it has, and High comes with a warning

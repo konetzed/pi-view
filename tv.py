@@ -5,6 +5,7 @@
 
   tv.py off      put the TV in standby (and tell the supervisor the TV is off on purpose)
   tv.py on       wake the TV, switch it to this Pi's input, retry until it reports 'on'
+  tv.py input    switch the TV to this Pi's input, without changing its power
   tv.py status   print the TV's reported power state
 
 Every run appends a line to ~/.local/state/pi-view/tv.log in local time.
@@ -27,6 +28,8 @@ FLAG = f"{DIR}/tv-off"
 LOG = f"{DIR}/tv.log"
 DEV = CFG.get("cec_device", "/dev/cec0")   # cec0 is the HDMI port next to USB-C
 PHYS = CFG.get("cec_address", "1.0.0.0")   # the TV input the Pi is plugged into (1.0.0.0 = HDMI 1)
+PACE = float(os.environ.get("PI_VIEW_PACE", "1"))  # the tests shorten the waits
+BY = " (from the web page)" if os.environ.get("PI_VIEW_BY") else ""  # the page says so when it runs this
 
 
 def log(msg):
@@ -55,11 +58,11 @@ def off():
     state = "?"
     for attempt in range(1, 4):
         cec("--to", "0", "--standby")
-        time.sleep(8)
+        time.sleep(8 * PACE)
         state = power()
         if state == "standby":
             break
-    log(f"off: TV reports {state} after {attempt} attempt(s)")
+    log(f"off: TV reports {state} after {attempt} attempt(s){BY}")
 
 
 def on():
@@ -67,9 +70,9 @@ def on():
     state = "?"
     for attempt in range(1, 7):
         cec("--to", "0", "--image-view-on")
-        time.sleep(6)
+        time.sleep(6 * PACE)
         cec("--active-source", f"phys-addr={PHYS}")
-        time.sleep(4)
+        time.sleep(4 * PACE)
         state = power()
         if state == "on":
             break
@@ -78,7 +81,15 @@ def on():
         os.remove(FLAG)
     except FileNotFoundError:
         pass
-    log(f"on: TV reports {state} after {attempt} attempt(s)")
+    log(f"on: TV reports {state} after {attempt} attempt(s){BY}")
+
+
+def switch_input():
+    configure()
+    cec("--active-source", f"phys-addr={PHYS}")
+    time.sleep(2 * PACE)
+    cec("--active-source", f"phys-addr={PHYS}")  # some TVs ignore the first one
+    log(f"input: sent active source for {PHYS}{BY}")
 
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -86,6 +97,8 @@ if cmd == "off":
     off()
 elif cmd == "on":
     on()
+elif cmd == "input":
+    switch_input()
 elif cmd == "status":
     configure()
     print(power())

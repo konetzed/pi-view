@@ -66,10 +66,12 @@ COMMANDS = {
                 "one, the old key is removed and you enter the new one on the web page."),
     "stop": ("stop", "stop the wall", "Stops the wall until you run 'pi-view start' or the Pi restarts."),
     "start": ("start", "start the wall again", "Starts the wall service."),
-    "tv": ("tv on|off|status", "switch the TV on or off over HDMI-CEC now, or ask what it is doing",
+    "tv": ("tv on|off|input|status", "switch the TV on or off over HDMI-CEC now, force its input, or ask what it is doing",
            "  on       wake the TV and switch it to this Pi's input\n  off      put the TV in standby\n"
+           "  input    switch the TV to this Pi's input, without changing its power\n"
            "  status   print the power state the TV reports\n\n"
-           "The nightly timers do the same at the times set on the web page."),
+           "The nightly timers do the same at the times set on the web page, which also has buttons for all of these.\n"
+           "The input is the HDMI port set on the page (cec_address in config.json, 1.0.0.0 for HDMI 1)."),
     "code": ("code", "a one-time pairing code for the web page, if you cannot see the TV",
              "Prints a six-digit code that lets one browser in, plus the page's address. It works once, for ten minutes."),
     "pairings": ("pairings", "list the browsers that are paired",
@@ -174,8 +176,8 @@ def main(args):
             sys.exit("pi-view quality [NAME low|medium|high|auto]")
         if cmd == "restore" and not [a for a in rest if a != "--yes"]:
             sys.exit("pi-view restore FILE  (see pi-view backup)")
-        if cmd == "tv" and rest not in (["on"], ["off"], ["status"]):
-            sys.exit("pi-view tv on|off|status")
+        if cmd == "tv" and rest not in (["on"], ["off"], ["input"], ["status"]):
+            sys.exit("pi-view tv on|off|input|status")
         run(script, *fixed, *rest)
     elif cmd == "upgrade":
         run("update.py", *rest)

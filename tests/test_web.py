@@ -64,10 +64,14 @@ class Web(unittest.TestCase):
         self.script("hostname", 'echo "192.0.2.50 10.0.0.5 fd00::1"')
         self.script("sudo", '[ ! -e "$HOME/no-sudo" ]')  # may restart the Pi without a password, unless that file is there
         self.script("dmesg", 'echo "[    1.000000] boot"')
+        # the TV: remembers what it was last told, answers a power question, and can be made slow
+        self.script("cec-ctl", 'echo "$*" >>"$HOME/cec.calls"\n[ -e "$HOME/slow" ] && sleep 2\ncase "$*" in\n'
+                    '*--standby*) echo standby >"$HOME/tvstate";;\n*--image-view-on*) echo on >"$HOME/tvstate";;\n'
+                    '*--give-device-power-status*) [ -e "$HOME/tvstate" ] && echo "pwr-state: $(cat "$HOME/tvstate")";;\nesac\nexit 0')
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", PI_VIEW_PORT=str(self.port),
+        env = dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=f"{self.home}/run", PI_VIEW_PORT=str(self.port), PI_VIEW_PACE="0.01",
                    PATH=f"{self.home}/bin:{os.environ['PATH']}")
         self.app, self.env = app, env
         self.server = subprocess.Popen([sys.executable, "-I", f"{app}/web.py"], env=env, start_new_session=True)
@@ -763,6 +767,7 @@ class Web(unittest.TestCase):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1", "-days", "1",
                         "-keyout", f"{self.home}/k.pem", "-out", f"{self.home}/c.pem"], capture_output=True, check=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2  # no old protocol versions, even in a test
         context.load_cert_chain(f"{self.home}/c.pem", f"{self.home}/k.pem")
         console.socket = context.wrap_socket(console.socket, server_side=True)
         for server in (other, console):
@@ -901,6 +906,122 @@ class Web(unittest.TestCase):
         self.pair()
         state = json.loads(self.ask("/api/state")[1])
         self.assertEqual((state["layout"], state["tiles"]), ("9", ["b", "a"]))
+
+    def wait_for_tv(self):
+        """The state of the TV buttons once the one that was pressed has finished."""
+        for _ in range(100):
+            now = json.loads(self.ask("/api/state")[1])["tvNow"]
+            if not now["busy"]:
+                return now
+            time.sleep(0.1)
+        self.fail("the TV button never finished")
+
+    def test_the_tv_buttons_send_the_cec_commands(self):
+        self.pair()
+        self.assertEqual(self.wait_for_tv()["last"], "")
+        self.assertEqual(self.ask("/api/tv-now", {"action": "on"})[0], 200)
+        now = self.wait_for_tv()
+        self.assertRegex(now["result"], r"^Turned on at \d\d:\d\d:\d\d, the TV said on\. From this page\.$")
+        self.assertEqual((now["ok"], now["last"]), (True, now["result"]))
+        calls = self.read("cec.calls")
+        self.assertIn("--image-view-on", calls)
+        self.assertIn("--active-source phys-addr=1.0.0.0", calls)
+        self.assertNotIn("--standby", calls)
+        open(f"{self.home}/cec.calls", "w").close()
+
+        self.assertEqual(self.ask("/api/tv-now", {"action": "off"})[0], 200)
+        self.assertRegex(self.wait_for_tv()["result"], r"^Turned off at \S+, the TV said standby\. From this page\.$")
+        self.assertIn("--standby", self.read("cec.calls"))
+        self.assertTrue(os.path.exists(f"{self.home}/.local/state/pi-view/tv-off"))  # the cameras may stop, as with the schedule
+        self.assertTrue(json.loads(self.ask("/api/state")[1])["status"]["tvOff"])
+        open(f"{self.home}/cec.calls", "w").close()
+
+        # forcing the input sends only the input, and leaves the power alone
+        self.assertEqual(self.ask("/api/tv-now", {"action": "input"})[0], 200)
+        self.assertRegex(self.wait_for_tv()["result"], r"^Switched the TV to the Pi at \S+\. From this page\.$")
+        calls = self.read("cec.calls")
+        self.assertEqual(calls.count("--active-source phys-addr=1.0.0.0"), 2)
+        for power in ("--standby", "--image-view-on"):
+            self.assertNotIn(power, calls)
+        self.assertTrue(os.path.exists(f"{self.home}/.local/state/pi-view/tv-off"))
+
+        self.assertEqual(self.ask("/api/tv-now", {"action": "check"})[0], 200)
+        self.assertEqual(self.wait_for_tv()["result"], "The TV says it is in standby.")
+        os.remove(f"{self.home}/tvstate")  # a TV with HDMI-CEC switched off does not answer
+        self.assertEqual(self.ask("/api/tv-now", {"action": "check"})[0], 200)
+        now = self.wait_for_tv()
+        self.assertEqual(now["ok"], False)
+        self.assertIn("did not answer", now["result"])
+
+        self.assertEqual(self.ask("/api/tv-now", {"action": "on"})[0], 200)
+        self.wait_for_tv()
+        self.assertFalse(os.path.exists(f"{self.home}/.local/state/pi-view/tv-off"))
+        for bad in ({}, {"action": "explode"}, {"action": ["on"]}, {"action": 5}):
+            self.assertEqual(self.ask("/api/tv-now", bad)[0], 400, bad)
+
+    def test_the_tv_buttons_take_one_press_at_a_time(self):
+        self.pair()
+        open(f"{self.home}/slow", "w").close()
+        self.assertEqual(self.ask("/api/tv-now", {"action": "on"})[0], 200)
+        now = json.loads(self.ask("/api/state")[1])["tvNow"]
+        self.assertEqual(now["busy"], "on")  # the answer came at once, and the page is told what is happening
+        status, text = self.ask("/api/tv-now", {"action": "off"})
+        self.assertEqual(status, 400)
+        self.assertIn("busy", text)
+        self.assertEqual(self.ask("/api/tv-now", {"action": "check"})[0], 400)
+        self.wait_for_tv()
+        self.assertNotIn("--standby", self.read("cec.calls"))  # the second press did nothing
+
+    def test_the_hdmi_port_is_a_setting_the_input_button_follows(self):
+        self.pair()
+        self.assertEqual(self.ask("/api/tv-port", {"port": 2})[0], 200)
+        self.assertEqual(self.config()["cec_address"], "2.0.0.0")
+        now = json.loads(self.ask("/api/state")[1])["tvNow"]
+        self.assertEqual((now["port"], now["address"]), (2, "2.0.0.0"))
+        self.assertEqual(self.ask("/api/tv-now", {"action": "input"})[0], 200)
+        self.wait_for_tv()
+        self.assertIn("--active-source phys-addr=2.0.0.0", self.read("cec.calls"))
+        for bad in (0, 5, "2", None, True, 1.5, [1]):
+            self.assertEqual(self.ask("/api/tv-port", {"port": bad})[0], 400, bad)
+        self.assertEqual(self.config()["cec_address"], "2.0.0.0")  # a refused request changes nothing
+        # a Pi behind an amplifier has a longer address, which only config.json can hold
+        cfg = self.config()
+        cfg["cec_address"] = "1.2.0.0"
+        with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
+            json.dump(cfg, f)
+        now = json.loads(self.ask("/api/state")[1])["tvNow"]
+        self.assertEqual((now["port"], now["address"]), (None, "1.2.0.0"))
+        cfg["cec_address"] = "nonsense"
+        with open(f"{self.home}/.config/pi-view/config.json", "w") as f:
+            json.dump(cfg, f)
+        self.assertEqual(json.loads(self.ask("/api/state")[1])["tvNow"]["address"], "1.0.0.0")
+
+    def test_the_tv_buttons_need_a_paired_browser_and_cec_ctl(self):
+        self.pair()
+        paired, self.cookie = self.cookie, ""
+        for path, body in (("/api/tv-now", {"action": "on"}), ("/api/tv-port", {"port": 2})):
+            self.assertEqual(self.ask(path, body)[0], 401, path)
+        self.assertEqual(self.read("cec.calls"), "")
+        self.cookie = paired
+        os.remove(f"{self.home}/bin/cec-ctl")
+        status, text = self.ask("/api/tv-now", {"action": "on"})
+        self.assertEqual(status, 400)
+        self.assertIn("cec-ctl is not installed", text)
+
+    def test_tv_input_from_the_command_line_and_the_help(self):
+        run = lambda *a: subprocess.run([sys.executable, f"{REPO}/pi-view", *a], env=self.env, capture_output=True, text=True)
+        self.assertEqual(run("tv", "input").returncode, 0)
+        self.assertEqual(self.read("cec.calls").count("--active-source phys-addr=1.0.0.0"), 2)
+        self.assertNotIn("--standby", self.read("cec.calls"))
+        self.assertNotIn("web page)", self.read(".local/state/pi-view/tv.log"))  # a shell is not the page
+        r = run("tv", "bogus")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pi-view tv on|off|input|status", r.stderr)
+        self.assertIn("input", run("tv", "--help").stdout)
+        with open(f"{REPO}/web/index.html") as f:
+            page = f.read()
+        for mark in ('id="tvnow-input"', "TV right now", 'id="tvport"', "/api/tv-now"):
+            self.assertIn(mark, page)
 
     def test_tv_times_and_upgrade(self):
         self.pair()
