@@ -280,6 +280,7 @@ with open("{self.home}/sudo.calls", "a") as f:
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("unknown command", bad.stderr)
         self.assertNotEqual(run("unpair").returncode, 0)  # needs an ID or "all"
+        self.assertNotEqual(run("bundles", "delete").returncode, 0)  # needs a name or "all"
         self.assertNotEqual(run("tv", "sideways").returncode, 0)
         self.assertEqual(run("drops").stdout.strip(), "No drops have been logged.")
 

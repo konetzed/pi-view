@@ -5,6 +5,8 @@
 
   debug.py bundle [--no-names]   save a debug bundle (a zip) and print where it is
   debug.py problems              list what pi-view has noticed, and what it did about it
+  debug.py bundles               list the saved bundles and their sizes
+  debug.py bundles delete NAME|all   delete one bundle, or all of them and the problem list
   debug.py restart-check         say whether this Pi may restart itself
   debug.py display               say whether the Pi can see a screen on its HDMI ports
 
@@ -15,6 +17,7 @@ address, key, network address and name in it is replaced by a label such as <url
 says which camera each label is; leave that file out (or use --no-names) to keep the camera names to yourself.
 """
 import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -363,7 +366,7 @@ def parts(reason):
         ("samples.log", tail(f"{STATE}/samples.log", 300)),
         ("update.log", tail(f"{STATE}/update.log", 100)),
         ("tv.log", tail(f"{STATE}/tv.log", 100)),
-        ("problems.txt", describe(problems()) or "(none)\n"),
+        ("problems.txt", describe(shown_problems()) or "(none)\n"),
         ("drivers.txt", run(["sh", "-c", "lsmod | grep -E 'bcm2835|v4l2|vc4|rpivid|videodev'; ls /dev/video* 2>&1"])),
     ]
     for player, tile, _ in players():
@@ -451,17 +454,96 @@ def prune():
             os.remove(f"{REPORTS}/{old}")
 
 
+REASONS = {"asked-for": "Asked for from a shell", "asked-for-on-the-page": "Asked for on this page",
+           "decoder-crash": "Video decoder crash", "decoder-stuck": "Video decoder errors", "wall-stalled": "Cameras stalled"}
+
+
+def bundle_info():
+    """Each saved bundle, newest first: its name, when it was made, its size in bytes and why."""
+    found = []
+    for name in bundles():
+        with contextlib.suppress(OSError):
+            st = os.stat(f"{REPORTS}/{name}")
+            slug = re.sub(r"^pi-view-debug-\d{8}-\d{6}-|\.zip$", "", name)
+            found.append({"name": name, "at": int(st.st_mtime), "size": st.st_size,
+                          "reason": REASONS.get(slug, slug.replace("-", " ").capitalize())})
+    return found
+
+
+def size_text(n):
+    """38016 -> "38 KB"."""
+    return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{max(1, round(n / 1000)) if n else 0} KB"
+
+
 # ---- what went wrong, and what was done about it
 
 def problems():
+    """Every entry, deleted ones too: the restart limits count them all."""
     data = read_json(PROBLEMS, [])
     return data if isinstance(data, list) else []
+
+
+def shown_problems():
+    return [p for p in problems() if not p.get("hidden")]
+
+
+@contextlib.contextmanager
+def problems_lock():
+    """One writer of the problem list at a time: the wall, the web page and the shell all change it."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    with open(f"{PROBLEMS}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def hide(which):
+    """Take entries off the list. They stay in the file, unseen, so deleting never loosens the restart limits."""
+    with problems_lock():
+        items = problems()
+        hit = [p for p in items if not p.get("hidden") and which(p)]
+        if hit:
+            for p in hit:
+                p["hidden"] = True
+            write_private(PROBLEMS, json.dumps(items, indent=1))
+    return hit
+
+
+def remove_bundles(names):
+    have = set(bundles())  # only a name from the folder's own list is ever removed
+    for name in have.intersection(names):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(f"{REPORTS}/{name}")
+
+
+def delete_bundle(name):
+    """Delete a bundle, and its entry in the problem list. False if there is no such bundle."""
+    if name not in bundles():
+        return False
+    remove_bundles([name])  # first: on a full card this makes the room to write the list
+    hide(lambda p: p.get("bundle") == name)
+    return True
+
+
+def delete_problem(at, kind):
+    """Delete an entry of the problem list, and its bundle. False if there is no such entry."""
+    def same(p):
+        return p.get("at") == at and p.get("kind") == kind
+
+    remove_bundles([p.get("bundle") for p in shown_problems() if same(p)])
+    return bool(hide(same))
+
+
+def delete_all():
+    """Delete every bundle and clear the problem list."""
+    remove_bundles(bundles())
+    hide(lambda p: True)
 
 
 def record(kind, summary_text, action, note, bundle=None):
     item = {"at": int(time.time()), "kind": kind, "summary": summary_text, "action": action, "note": note,
             "bundle": os.path.basename(bundle) if bundle else None, "boot": boot_id()}
-    write_private(PROBLEMS, json.dumps((problems() + [item])[-KEEP_PROBLEMS:], indent=1))
+    with problems_lock():
+        write_private(PROBLEMS, json.dumps((problems() + [item])[-KEEP_PROBLEMS:], indent=1))
     return item
 
 
@@ -598,7 +680,24 @@ def main(args):
         except RuntimeError as e:
             sys.exit(f"pi-view: {e}")
     elif args == ["problems"]:
-        print(describe(problems()) or "Nothing has gone wrong that pi-view noticed.", end="")
+        print(describe(shown_problems()) or "Nothing has gone wrong that pi-view noticed.", end="")
+    elif args == ["bundles"]:
+        found = bundle_info()
+        if not found:
+            return print("No debug bundles are saved.")
+        for b in found:
+            print(f"{time.strftime('%b %d %H:%M', time.localtime(b['at']))}  {size_text(b['size']):>7}  {b['name']}")
+        print(f"{len(found)} bundle{'' if len(found) == 1 else 's'}, {size_text(sum(b['size'] for b in found))} in total. "
+              f"The newest {KEEP_BUNDLES} are kept.")
+        print("Delete one with: pi-view bundles delete NAME (or all)")
+    elif args[:2] == ["bundles", "delete"] and len(args) == 3:
+        if args[2] == "all":
+            delete_all()
+            print("Deleted every bundle and cleared the problem list.")
+        elif delete_bundle(args[2]):
+            print(f"Deleted {args[2]}.")
+        else:
+            sys.exit(f"pi-view: no bundle called {args[2]!r} (see pi-view bundles)")
     elif args == ["display"]:
         print(display())
     elif args == ["restart-check"]:

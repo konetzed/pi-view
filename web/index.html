@@ -45,6 +45,17 @@ button:disabled{opacity:.5;cursor:default}
 .qnote.warn{color:var(--warn);background:var(--warnbg);border-radius:6px;padding:2px 6px}
 .choice button[aria-disabled="true"]{opacity:.45;cursor:default}
 @container (max-height:100px){.shape,.qnote{display:none}}
+.prow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;padding:8px 0;border-top:1px solid var(--line);align-items:baseline}
+.prow .when{color:var(--soft);white-space:nowrap}
+.acts{display:flex;gap:10px;align-items:center;justify-content:flex-end;white-space:nowrap}
+.acts .size{color:var(--soft)}
+.acts button{padding:3px 7px;line-height:0;align-self:center}
+@media (max-width:520px){.prow{grid-template-columns:auto minmax(0,1fr)}.prow .acts{grid-column:2;justify-content:flex-start}}
+.total{border-top:1px solid var(--line);padding-top:10px}
+.total[hidden]{display:none}
+#confirmdelete{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;padding:8px 12px;border-radius:8px;color:var(--bad);border:1px solid var(--bad);font-size:14px}
+#confirmdelete[hidden]{display:none}
+#confirmdelete span{flex:1;min-width:220px}
 #wall select{width:100%;font-size:12px;padding:2px}
 </style>
 </head>
@@ -139,6 +150,13 @@ button:disabled{opacity:.5;cursor:default}
 <p class="note" id="autonote"></p>
 <h3 style="font-size:14px;font-weight:500;margin:14px 0 4px">Recent problems</h3>
 <div id="problems" style="font-size:14px"></div>
+<div id="madeblock" hidden>
+<h3 style="font-size:14px;font-weight:500;margin:14px 0 4px">Bundles you made</h3>
+<div id="made" style="font-size:14px"></div>
+</div>
+<div id="totalrow" class="row between total" hidden><span><strong id="total"></strong> <span class="note" id="totalfacts"></span></span><button id="deleteall">Delete all</button></div>
+<div id="confirmdelete" role="alert" hidden><span id="confirmtext"></span><button id="confirmyes"></button><button id="confirmno">Cancel</button></div>
+<p id="deletemsg" role="status"></p>
 <div class="row"><button id="bundle">Create debug bundle</button><label style="margin:0"><input type="checkbox" id="nonames"> Leave camera names out</label><span id="bundlemsg"></span></div>
 <p class="note">Stream addresses, keys and network addresses are always removed. Each camera shows as cam1, cam2 and so on, and cameras.txt in the zip says which is which, so someone helping you can tell which camera had the trouble.</p>
 <p class="note">If this page will not load, run <code>pi-view debug</code> on the Pi.</p>
@@ -401,37 +419,89 @@ function showRestore(name, a) {
 
 const bundleUrl = name => `/api/debug/${name}` + ($("nonames").checked ? "?names=0" : "");
 
+const sizeText = n => n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${n ? Math.max(1, Math.round(n / 1000)) : 0} KB`;
+let deleting = null, problemsDrawn = "", lastState = null;  // deleting: what is waiting for a yes
+
+function trash(label, ask) {
+  const svg = (tag, attrs) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, v));
+    return node;
+  };
+  const b = document.createElement("button");
+  b.type = "button";
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  const icon = svg("svg", {viewBox: "0 0 24 24", width: 16, height: 16, fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true"});
+  icon.appendChild(svg("path", {d: "M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4h6v3"}));
+  b.appendChild(icon);
+  b.onclick = () => { deleting = ask; $("deletemsg").textContent = ""; drawConfirm(); $("confirmno").focus(); };
+  return b;
+}
+
+function bundleRow(box, at, text, bundle, size, button) {
+  const row = box.appendChild(document.createElement("div"));
+  const [when, what, acts] = ["span", "span", "span"].map(t => row.appendChild(document.createElement(t)));
+  row.className = "prow";
+  when.className = "when";
+  when.textContent = piTime(at, lastState.clock);
+  what.textContent = text;
+  acts.className = "acts";
+  if (bundle) {
+    const bytes = acts.appendChild(document.createElement("span")), a = acts.appendChild(document.createElement("a"));
+    bytes.className = "size";
+    bytes.textContent = sizeText(size);
+    a.textContent = "Download";
+    a.href = bundleUrl(bundle);
+    a.dataset.name = bundle;
+  }
+  acts.appendChild(button);
+}
+
+function drawConfirm() {
+  $("confirmdelete").hidden = !deleting;
+  if (!deleting) return;
+  $("confirmtext").textContent = `${deleting.question} This can't be undone.`;
+  $("confirmyes").textContent = deleting.yes;
+}
+
 function showProblems(state) {
-  const list = state.problems, auto = state.autoRestart, box = $("problems");
+  const list = state.problems, made = state.bundles.others, count = state.bundles.count, auto = state.autoRestart;
+  lastState = state;
   $("autorestart").checked = auto.enabled;
   $("autonote").textContent = auto.allowed
     ? "It saves a debug bundle first, and never restarts more than once in half an hour."
     : "This Pi cannot restart itself yet. On the Pi, run: bash ~/pi-view/install.sh";
   $("autonote").className = auto.allowed ? "note" : "err";
-  box.textContent = "";
-  if (!list.length) {
-    box.appendChild(document.createElement("p")).className = "note";
-    box.lastChild.textContent = "No problems noticed.";
-  }
-  list.forEach(p => {
-    const row = document.createElement("div"), when = document.createElement("span"), what = document.createElement("span");
-    row.className = "row";
-    row.style.cssText = "flex-wrap:nowrap;align-items:baseline;gap:12px";
-    when.textContent = piTime(p.at, state.clock);
-    when.style.cssText = "color:var(--soft);white-space:nowrap;flex:none";
-    what.textContent = `${p.summary}. ${p.note}`;
-    what.style.flex = "1";
-    row.append(when, what);
-    if (p.bundle) {
-      const a = document.createElement("a");
-      a.textContent = "Download";
-      a.href = bundleUrl(p.bundle);
-      a.dataset.name = p.bundle;
-      a.style.flex = "none";
-      row.appendChild(a);
+  // drawn again only when something changed, so a button is not replaced under the pointer
+  const drawn = JSON.stringify([list, state.bundles, state.clock.offset]);
+  if (drawn !== problemsDrawn) {
+    problemsDrawn = drawn;
+    const box = $("problems");
+    box.textContent = "";
+    if (!list.length) {
+      box.appendChild(document.createElement("p")).className = "note";
+      box.lastChild.textContent = "No problems noticed.";
     }
-    box.appendChild(row);
-  });
+    list.forEach(p => bundleRow(box, p.at, `${p.summary}. ${p.note}`, p.bundle, p.size, trash("Delete this problem and its bundle",
+      {path: "/api/problem-delete", body: {at: p.at, kind: p.kind}, yes: "Delete",
+       question: p.bundle ? "Delete this entry and its bundle?" : "Delete this entry?"})));
+    $("made").textContent = "";
+    made.forEach(b => bundleRow($("made"), b.at, b.reason, b.name, b.size, trash("Delete this bundle",
+      {path: "/api/bundle-delete", body: {name: b.name}, yes: "Delete", question: "Delete this bundle?"})));
+    $("madeblock").hidden = !made.length;
+    $("totalrow").hidden = !count && !list.length;
+    $("total").textContent = `${sizeText(state.bundles.total)} in total`;
+    $("totalfacts").textContent = `· ${count} bundle${count === 1 ? "" : "s"}; the newest ${state.bundles.keep} are kept`;
+    $("deleteall").onclick = () => {
+      deleting = {path: "/api/bundles-clear", body: {}, yes: "Delete all",
+        question: count ? `Delete ${count === 1 ? "the bundle" : `all ${count} bundles`} and clear the problem list?` : "Clear the problem list?"};
+      $("deletemsg").textContent = "";
+      drawConfirm();
+      $("confirmno").focus();
+    };
+  }
+  drawConfirm();
   // The Pi restarting itself is worth a notice until it has been seen.
   const last = list.find(p => p.action === "restarted");
   const due = Boolean(last) && Number(localStorage.getItem("seenRestart") || 0) < last.at;
@@ -569,7 +639,20 @@ $("autorestart").onchange = async () => {
   try { await call("/api/auto-restart", {enabled: $("autorestart").checked}); } catch (e) { say("bundlemsg", e.message, false); }
   refresh();
 };
-$("nonames").onchange = () => document.querySelectorAll("#problems a, #crashedlink").forEach(a => {
+$("confirmno").onclick = () => { deleting = null; drawConfirm(); };
+$("confirmyes").onclick = async () => {
+  const ask = deleting;
+  if (!ask) return;
+  $("confirmyes").disabled = true;
+  try {
+    await call(ask.path, ask.body);
+    deleting = null;
+    say("deletemsg", "Deleted.", true);
+    await refresh();
+  } catch (e) { say("deletemsg", e.message, false); }
+  finally { $("confirmyes").disabled = false; drawConfirm(); }
+};
+$("nonames").onchange = () => document.querySelectorAll("#problems a, #made a, #crashedlink").forEach(a => {
   if (a.dataset.name || a.id === "crashedlink") a.href = a.href.split("?")[0] + ($("nonames").checked ? "?names=0" : "");
 });
 $("bundle").onclick = () => act($("bundle"), "bundlemsg", "Making the bundle. This takes a few seconds.", "Saved. Downloading.", async () => {

@@ -188,6 +188,42 @@ class Web(unittest.TestCase):
         self.assertEqual(self.fetch("/api/debug/..%2Fconfig.json")[0], 404)
         self.assertEqual(self.fetch("/api/debug/pi-view-debug-x.zip/../../x")[0], 404)
 
+    def test_bundles_show_their_sizes_and_can_be_deleted(self):
+        for path, body in (("/api/bundle-delete", {"name": "x"}), ("/api/problem-delete", {}), ("/api/bundles-clear", {})):
+            self.assertEqual(self.ask(path, body)[0], 401, path)
+        self.pair()
+        state = lambda: json.loads(self.ask("/api/state")[1])  # noqa: E731
+        self.assertEqual((state()["bundles"]["count"], state()["bundles"]["total"]), (0, 0))
+
+        reports = f"{self.home}/.local/state/pi-view/reports"
+        os.makedirs(reports, exist_ok=True)
+        crash, stall = "pi-view-debug-20261220-000001-decoder-crash.zip", "pi-view-debug-20261220-000002-wall-stalled.zip"
+        mine = "pi-view-debug-20261220-000003-asked-for-on-the-page.zip"
+        for name, size in ((crash, 100), (stall, 200), (mine, 300)):
+            with open(f"{reports}/{name}", "w") as f:
+                f.write("x" * size)
+        with open(f"{self.home}/.local/state/pi-view/problems.json", "w") as f:
+            json.dump([{"at": 1000 + i, "kind": k, "summary": "S", "action": "kept", "note": "N", "bundle": b}
+                       for i, (k, b) in enumerate((("decoder-crash", crash), ("wall-stalled", stall)))], f)
+        now = state()
+        self.assertEqual([(p["bundle"], p["size"]) for p in now["problems"]], [(stall, 200), (crash, 100)])
+        self.assertEqual((now["bundles"]["count"], now["bundles"]["total"], now["bundles"]["keep"]), (3, 600, 12))
+        self.assertEqual([(b["name"], b["size"]) for b in now["bundles"]["others"]], [(mine, 300)])
+
+        for body in ({"name": "../../config.json"}, {"name": ["x"]}, {}):
+            self.assertEqual(self.ask("/api/bundle-delete", body)[0], 400, body)
+        for body in ({"at": "1000", "kind": "decoder-crash"}, {"at": 1000, "kind": "other"}, {}):
+            self.assertEqual(self.ask("/api/problem-delete", body)[0], 400, body)
+
+        self.assertEqual(self.ask("/api/bundle-delete", {"name": mine})[0], 200)
+        self.assertEqual(state()["bundles"]["others"], [])
+        self.assertEqual(self.ask("/api/problem-delete", {"at": 1000, "kind": "decoder-crash"})[0], 200)
+        self.assertEqual([p["kind"] for p in state()["problems"]], ["wall-stalled"])
+        self.assertEqual(os.listdir(reports), [stall])
+        self.assertEqual(self.ask("/api/bundles-clear", {})[0], 200)
+        now = state()
+        self.assertEqual((now["problems"], now["bundles"]["count"], os.listdir(reports)), ([], 0, []))
+
     def test_the_page_says_when_the_pi_may_not_restart_itself(self):
         open(f"{self.home}/no-sudo", "w").close()
         self.pair()

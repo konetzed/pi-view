@@ -2,6 +2,12 @@
 
 The setup page shows these lines after an upgrade, so keep each one short and in plain words.
 
+## 0.3.13
+- The page shows the size of each debug bundle and the total
+- Delete buttons for one bundle or problem, or all of them
+- Bundles you made yourself are now listed on the page
+- New command: pi-view bundles lists the bundles and deletes them
+
 ## 0.3.12
 - The status box says "No display detected" when the Pi sees no screen on either HDMI port
 - pi-view status says the same, and debug bundles record whether a screen was seen

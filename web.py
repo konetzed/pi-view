@@ -498,10 +498,31 @@ class Wall:
     def problems(self):
         """What pi-view noticed going wrong, newest first, with the name of each saved bundle if it still exists."""
         d = debugger()
-        have = set(d.bundles())
+        sizes = {b["name"]: b["size"] for b in d.bundle_info()}
+        # the newest ten, and any older one that still has a bundle
+        listed = [p for i, p in enumerate(reversed(d.shown_problems())) if i < 10 or p.get("bundle") in sizes]
         return [{**{k: p.get(k) for k in ("at", "kind", "summary", "note", "action")},
-                 "bundle": p["bundle"] if p.get("bundle") in have else None}
-                for p in reversed(d.problems()[-10:])]
+                 "bundle": p["bundle"] if p.get("bundle") in sizes else None, "size": sizes.get(p.get("bundle"))}
+                for p in listed]
+
+    def bundles(self):
+        """The bundles' total size, and those that no problem entry stands for."""
+        d = debugger()
+        found = d.bundle_info()
+        taken = {p.get("bundle") for p in d.shown_problems()}
+        return {"count": len(found), "total": sum(b["size"] for b in found), "keep": d.KEEP_BUNDLES,
+                "others": [b for b in found if b["name"] not in taken]}
+
+    def delete_bundle(self, name):
+        if not isinstance(name, str) or not debugger().delete_bundle(name):
+            raise Problem("That bundle is gone.")
+
+    def delete_problem(self, at, kind):
+        if type(at) is not int or not isinstance(kind, str) or not debugger().delete_problem(at, kind):
+            raise Problem("That entry is gone.")
+
+    def clear_bundles(self):
+        debugger().delete_all()
 
     def state(self):
         cfg = read_json(CONFIG, {})
@@ -525,6 +546,7 @@ class Wall:
             "clock": clock(),
             "status": self.status(),
             "problems": self.problems(),
+            "bundles": self.bundles(),
             "autoRestart": {"enabled": cfg.get("autoRestart", True) is not False,
                             "allowed": self.cached("may-restart", 60, debugger().can_restart)},
         }
@@ -1064,6 +1086,9 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/restore": lambda: self.wall.restore(body.get("backup")),
                 "/api/auto-restart": lambda: self.wall.auto_restart(body.get("enabled")),
                 "/api/debug-bundle": self.wall.debug_bundle,
+                "/api/bundle-delete": lambda: self.wall.delete_bundle(body.get("name")),
+                "/api/problem-delete": lambda: self.wall.delete_problem(body.get("at"), body.get("kind")),
+                "/api/bundles-clear": self.wall.clear_bundles,
                 "/api/restart": self.wall.restart,
                 "/api/check-update": self.wall.check_update,
                 "/api/upgrade": lambda: self.wall.upgrade(False),

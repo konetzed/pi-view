@@ -258,6 +258,65 @@ open("{self.home}/sudo.calls", "a").write(" ".join(sys.argv[1:]) + "\\n")''')
         self.d.prune()
         self.assertEqual(len(self.d.bundles()), self.d.KEEP_BUNDLES)
 
+    def saved(self, *names):
+        """Stand-in bundles of the given sizes, and a problem entry for each one that is not asked for by hand."""
+        os.makedirs(self.d.REPORTS, exist_ok=True)
+        for name, size in names:
+            put(f"{self.d.REPORTS}/{name}", "x" * size)
+
+    def test_bundles_are_listed_with_their_sizes_and_reasons(self):
+        self.assertEqual(self.d.bundle_info(), [])
+        self.saved(("pi-view-debug-20261220-174639-decoder-crash.zip", 30790),
+                   ("pi-view-debug-20261229-150157-asked-for-on-the-page.zip", 38016))
+        found = self.d.bundle_info()
+        self.assertEqual([(b["size"], b["reason"]) for b in found],
+                         [(38016, "Asked for on this page"), (30790, "Video decoder crash")])
+        self.assertEqual([self.d.size_text(n) for n in (0, 12, 30790, 68806, 2_500_000)],
+                         ["0 KB", "1 KB", "31 KB", "69 KB", "2.5 MB"])
+
+    def test_a_deleted_bundle_takes_its_entry_along_and_the_restart_limits_stay(self):
+        one, two = "pi-view-debug-20261220-000001-decoder-crash.zip", "pi-view-debug-20261220-000002-wall-stalled.zip"
+        self.saved((one, 10), (two, 20))
+        self.d.record("decoder-crash", "A fault", "restarted", "The Pi was restarted.", one)
+        self.d.record("wall-stalled", "A stall", "kept", "Nothing was restarted.", two)
+        self.assertFalse(self.d.delete_bundle("../config.json"))  # only a name from the folder's own list
+        self.assertTrue(os.path.exists(f"{self.home}/.config/pi-view/config.json"))
+
+        self.assertTrue(self.d.delete_bundle(one))
+        self.assertEqual(self.d.bundles(), [two])
+        self.assertEqual([p["kind"] for p in self.d.shown_problems()], ["wall-stalled"])
+        self.assertFalse(self.d.may_restart(self.d.problems())[0])  # the restart still counts
+        self.assertFalse(self.d.delete_bundle(one))
+
+        at = self.d.shown_problems()[0]["at"]
+        self.assertFalse(self.d.delete_problem(at, "decoder-crash"))
+        self.assertTrue(self.d.delete_problem(at, "wall-stalled"))
+        self.assertEqual((self.d.bundles(), self.d.shown_problems(), len(self.d.problems())), ([], [], 2))
+
+    def test_delete_all_empties_the_folder_and_the_list(self):
+        self.saved(("pi-view-debug-20261220-000001-decoder-crash.zip", 10), ("pi-view-debug-20261220-000002-asked-for.zip", 10))
+        self.d.record("decoder-crash", "A fault", "restarted", "The Pi was restarted.", "pi-view-debug-20261220-000001-decoder-crash.zip")
+        self.d.delete_all()
+        self.assertEqual((self.d.bundles(), self.d.shown_problems()), ([], []))
+        self.assertFalse(self.d.may_restart(self.d.problems())[0])
+
+    def test_bundles_from_the_command_line(self):
+        def run(*args):
+            return subprocess.run([sys.executable, "-I", f"{REPO}/debug.py", "bundles", *args], env=self.env,
+                                  capture_output=True, text=True, timeout=60)
+
+        self.assertIn("No debug bundles", run().stdout)
+        one, two = "pi-view-debug-20261220-000001-asked-for.zip", "pi-view-debug-20261220-000002-asked-for.zip"
+        self.saved((one, 30790), (two, 38016))
+        listed = run().stdout
+        for word in (one, two, "31 KB", "38 KB", "2 bundles, 69 KB in total"):
+            self.assertIn(word, listed)
+        self.assertNotEqual(run("delete", "nothing.zip").returncode, 0)
+        self.assertEqual(run("delete", one).returncode, 0)
+        self.assertEqual(self.d.bundles(), [two])
+        self.assertEqual(run("delete", "all").returncode, 0)
+        self.assertEqual(self.d.bundles(), [])
+
     def test_command_line_makes_a_bundle_without_the_web_page(self):
         r = subprocess.run([sys.executable, "-I", f"{REPO}/debug.py", "bundle"], env=self.env, capture_output=True,
                            text=True, timeout=60)

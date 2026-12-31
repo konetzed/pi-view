@@ -234,7 +234,7 @@ own network is fine and the trouble is between the console and those cameras. Th
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/problems-dark.png">
-  <img src="docs/images/problems.png" alt="Problems and debug: the automatic restart option, recent problems, and Create debug bundle" width="520">
+  <img src="docs/images/problems.png" alt="Problems and debug: the automatic restart option, recent problems and saved bundles with their sizes and delete buttons, and Create debug bundle" width="520">
 </picture>
 
 ## Debug bundles
@@ -252,6 +252,11 @@ give one away, it is not made. Each camera appears as `cam1`, `cam2` and so on (
 `cameras.txt` says which camera that is, with its picture size and Fill or Fit, so someone helping you can tell which
 camera had the trouble (the stream it is set to is there too). Use `pi-view debug --no-names` (or tick "Leave camera names out") to leave the names out of
 `cameras.txt` as well. Bundles are kept in `~/.local/state/pi-view/reports/`; the newest 12 stay.
+
+The page shows each bundle's size and the total, and can delete one or all of them. Deleting an entry under
+**Recent problems** deletes its bundle too. It cannot be undone, and it does not change the limits on automatic
+restarts. From a shell: `pi-view bundles` lists them, `pi-view bundles delete NAME` deletes one and
+`pi-view bundles delete all` deletes them all.
 
 ## TV on and off
 

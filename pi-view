@@ -27,6 +27,11 @@ COMMANDS = {
     "problems": ("problems", "crashes and mass stalls pi-view noticed, and what it did",
                  "Lists what pi-view recorded: a video decoder crash, or most cameras stalling at once, with the time and\n"
                  "whether the Pi was restarted. Each has a debug bundle saved with it (see 'pi-view help debug')."),
+    "bundles": ("bundles [delete NAME|all]", "list the saved debug bundles and their sizes, or delete them",
+                "Lists each saved bundle with its date and size, and the total.\n\n"
+                "  delete NAME   delete that bundle, and its entry in the problem list\n"
+                "  delete all    delete every bundle and clear the problem list\n\n"
+                "Deleting cannot be undone. It does not change the limits on automatic restarts."),
     "debug": ("debug [--no-names]", "save a debug bundle: logs and tile states, with addresses removed",
               "Writes a zip to ~/.local/state/pi-view/reports and prints where it is. It holds kernel messages, each tile's\n"
               "player log, the drop log, temperature, throttling and each tile's live state.\n\n"
@@ -90,7 +95,7 @@ COMMANDS = {
                  "Switches back to the previous version, restarts the wall and checks that tiles play."),
 }
 GROUPS = [("Looking", ["status", "health", "stats", "drops", "problems"]),
-          ("Debugging", ["debug", "restart-check"]),
+          ("Debugging", ["debug", "bundles", "restart-check"]),
           ("The wall and the TV", ["restart", "layouts", "layout", "quality", "backup", "restore", "stop", "start", "tv"]),
           ("Pairing a browser", ["code", "pairings", "unpair"]),
           ("Versions", ["version", "check", "upgrade", "rollback"])]
@@ -154,7 +159,7 @@ def main(args):
         "backup": ("web.py", ["backup"]), "restore": ("web.py", ["restore"]),
         "code": ("web.py", ["code"]), "pairings": ("web.py", ["pairings"]), "unpair": ("web.py", ["unpair"]),
         "debug": ("debug.py", ["bundle"]), "problems": ("debug.py", ["problems"]),
-        "restart-check": ("debug.py", ["restart-check"]),
+        "restart-check": ("debug.py", ["restart-check"]), "bundles": ("debug.py", ["bundles"]),
         "check": ("update.py", ["check"]), "rollback": ("update.py", ["rollback"]),
         "version": ("update.py", ["version"]), "tv": ("tv.py", []),
     }
@@ -172,6 +177,8 @@ def main(args):
         script, fixed = simple[cmd]
         if cmd == "unpair" and len(rest) != 1:
             sys.exit("pi-view unpair ID|all  (see pi-view pairings)")
+        if cmd == "bundles" and rest and (len(rest) != 2 or rest[0] != "delete"):
+            sys.exit("pi-view bundles [delete NAME|all]")
         if cmd == "layout" and not rest:
             sys.exit("pi-view layout NAME  (see pi-view layouts)")
         if cmd == "quality" and len(rest) not in (0, 2):
