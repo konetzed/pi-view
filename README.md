@@ -8,13 +8,14 @@ in a grid on the TV, restarted when a stream drops, with the TV switched off and
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/layout-dark.png">
-  <img src="docs/images/layout.png" alt="The setup page: saved layouts, the six-camera layout with a camera in each tile, and Fill or Fit for the 4:3 cameras" width="560">
+  <img src="docs/images/layout.png" alt="The setup page: saved layouts, the six-camera layout with a camera and a Stream choice in each tile, and Fill or Fit for the 4:3 cameras" width="560">
 </picture>
 </p>
 
 <p align="center"><sub>The setup page, which you open from your phone or computer. The camera names here are made up.</sub></p>
 
 [What has been tested](#what-has-been-tested) ·
+[To do](#to-do) ·
 [Setup](#setup) ·
 [Running it](#running-it) ·
 [The `pi-view` command](#the-pi-view-command) ·
@@ -39,6 +40,26 @@ from UniFi Protect:
 | 4K streams | garbage on screen; do not use them |
 
 A fan or heatsink is advisable. Pi 5, H.265 cameras and a second display are untested.
+
+## To do
+
+Help is welcome, especially if you have the hardware. See [Contributing](CONTRIBUTING.md).
+
+Needs testing:
+
+- [ ] Raspberry Pi 5 (it has no H.264 hardware decoder, so it may manage far fewer cameras)
+- [ ] Raspberry Pi 3
+- [ ] High streams on a Pi 4
+- [ ] H.265 cameras
+- [ ] The TV buttons on a real TV
+
+Not built yet:
+
+- [ ] A second display on HDMI 2
+- [ ] An API for Home Assistant and other tools
+- [ ] Camera sources other than UniFi Protect
+- [ ] Doorbell package cameras
+- [ ] HTTPS for the setup page
 
 ## Setup
 
@@ -100,7 +121,7 @@ Then, on the page:
 
    <picture>
      <source media="(prefers-color-scheme: dark)" srcset="docs/images/tv-schedule-dark.png">
-     <img src="docs/images/tv-schedule.png" alt="Step 3: the TV schedule, with the option to stop the cameras while the TV is off" width="520">
+     <img src="docs/images/tv-schedule.png" alt="Step 3: the TV schedule, with the option to stop the cameras while the TV is off, and buttons to control the TV now" width="520">
    </picture>
 
 **Backup and restore** (step 5 on the page) saves the layout, saved layouts, camera positions, Fill or Fit, TV times
@@ -158,8 +179,8 @@ edit `config.json` by hand. Then run `systemctl --user restart pi-view`.
 | see each tile | `pi-view stats` |
 | see dropped streams (and the note when three or more cameras stall together) | `pi-view drops` |
 
-Each tile uses the encrypted stream and zero-copy decoding. To give a tile the Medium stream, put
-`{"6": "rtsps+zc+med"}` in `~/.local/state/pi-view/variants.json` and restart.
+Each tile uses the encrypted stream and zero-copy decoding. To choose a camera's stream, use **Stream** on the
+page or `pi-view quality` (see [Settings](#settings)).
 
 ## The `pi-view` command
 
@@ -252,7 +273,7 @@ press is also a line in `~/.local/state/pi-view/tv.log`.
 ## Making a release
 
 Change `VERSION`, commit, then push a matching tag such as `v0.2.0`. GitHub runs the tests and publishes
-the release. Features get a new minor number, fixes a new last number.
+the release. While the project is early, new features and fixes both raise the last number (0.3.x).
 
 ```bash
 python3 -m unittest discover -s tests
